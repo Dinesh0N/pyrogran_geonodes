@@ -1,0 +1,626 @@
+"""Native C++20 AVX2+OpenMP Voxel Smoke & Fire solver bridge (zero-copy in-memory output)."""
+
+from __future__ import annotations
+
+import ctypes
+import os
+import shutil
+import subprocess
+from pathlib import Path
+from typing import Optional, Tuple
+
+import numpy as np
+
+_EXT_ROOT = Path(__file__).resolve().parent.parent
+_CPP_SRC = _EXT_ROOT / "cpp" / "smoke_fire_solver.cpp"
+_LIB_PATH = _EXT_ROOT / "bin" / "libsmoke_fire_solver.so"
+
+_LIB: Optional[ctypes.CDLL] = None
+
+
+class SolverParams(ctypes.Structure):
+    """Exact ABI mirror of C++ SolverParams in cpp/smoke_fire_solver.cpp."""
+
+    _fields_ = [
+        ("dt", ctypes.c_float),
+        ("dx", ctypes.c_float),
+        ("buoyancy", ctypes.c_float),
+        ("smoke_gravity", ctypes.c_float),
+        ("vorticity", ctypes.c_float),
+        ("turbulence", ctypes.c_float),
+        ("fuel_rate", ctypes.c_float),
+        ("burn_rate", ctypes.c_float),
+        ("flame_temp", ctypes.c_float),
+        ("smoke_density", ctypes.c_float),
+        ("dissipation", ctypes.c_float),
+        ("cooling", ctypes.c_float),
+        ("emit_vx", ctypes.c_float),
+        ("emit_vy", ctypes.c_float),
+        ("emit_vz", ctypes.c_float),
+        ("pressure_iters", ctypes.c_int32),
+        ("frame_index", ctypes.c_int32),
+        ("emit_min", ctypes.c_float * 3),
+        ("emit_max", ctypes.c_float * 3),
+        ("emit_shape", ctypes.c_int32),
+        ("col_min", ctypes.c_float * 3),
+        ("col_max", ctypes.c_float * 3),
+        ("has_collider", ctypes.c_int32),
+        ("col_shape", ctypes.c_int32),
+        ("col_vx", ctypes.c_float),
+        ("col_vy", ctypes.c_float),
+        ("col_vz", ctypes.c_float),
+        ("cooling_shrinkage", ctypes.c_float),
+        ("wind_vx", ctypes.c_float),
+        ("wind_vy", ctypes.c_float),
+        ("wind_vz", ctypes.c_float),
+        ("wind_noise_scale", ctypes.c_float),
+        ("disturbance", ctypes.c_float),
+        ("advection_reflection", ctypes.c_float),
+        ("shredding", ctypes.c_float),
+        ("flame_expansion", ctypes.c_float),
+        ("viscosity", ctypes.c_float),
+        ("source_frames", ctypes.c_int32),
+        ("close_floor", ctypes.c_int32),
+        ("has_custom_emitter", ctypes.c_int32),
+        ("has_curve_guide", ctypes.c_int32),
+        ("curve_flow_speed", ctypes.c_float),
+        ("curve_suction", ctypes.c_float),
+        ("curve_radius", ctypes.c_float),
+        ("curve_swirl", ctypes.c_float),
+        ("curve_travel_speed", ctypes.c_float),
+        ("emit_along_curve", ctypes.c_int32),
+        ("auto_curve_start", ctypes.c_int32),
+        ("flame_height", ctypes.c_float),
+        ("flame_taper", ctypes.c_float),
+        ("flame_spread", ctypes.c_float),
+        ("axis_swirl", ctypes.c_float),
+        ("flame_curl_detail", ctypes.c_float),
+        ("flame_sharpness", ctypes.c_float),
+        ("volume_smoothness", ctypes.c_float),
+        ("air_drag", ctypes.c_float),
+        ("thermal_diffusion", ctypes.c_float),
+        ("fire_spread", ctypes.c_float),
+        ("ignition_temp", ctypes.c_float),
+        ("pulse_interval", ctypes.c_int32),
+        ("has_solid_velocity", ctypes.c_int32),
+        ("mesh_vel_mult", ctypes.c_float),
+        ("advection_mode", ctypes.c_int32),
+        ("combustion_mode", ctypes.c_int32),
+        ("wavelet_detail", ctypes.c_float),
+        ("baroclinic_strength", ctypes.c_float),
+        ("oxygen_rate", ctypes.c_float),
+        ("boundary_flags", ctypes.c_int32),
+        ("sparse_tiles", ctypes.c_int32),
+        ("enable_dual_rest", ctypes.c_int32),
+        ("upres_factor", ctypes.c_int32),
+        ("radiative_heat", ctypes.c_float),
+        ("premixed_blue", ctypes.c_float),
+        ("puffing_strength", ctypes.c_float),
+    ]
+
+
+def _ensure_compiled_library() -> Path:
+    """Compile bin/libsmoke_fire_solver.so if missing or older than cpp/smoke_fire_solver.cpp."""
+    needs_build = not _LIB_PATH.exists()
+    if not needs_build and _CPP_SRC.exists():
+        needs_build = _CPP_SRC.stat().st_mtime > _LIB_PATH.stat().st_mtime
+    if needs_build and _CPP_SRC.exists():
+        gpp = shutil.which("g++")
+        if gpp:
+            _LIB_PATH.parent.mkdir(parents=True, exist_ok=True)
+            cmd = [
+                gpp,
+                "-O3",
+                "-std=c++20",
+                "-march=native",
+                "-mavx2",
+                "-mfma",
+                "-ffast-math",
+                "-fopenmp",
+                "-shared",
+                "-fPIC",
+                str(_CPP_SRC),
+                "-o",
+                str(_LIB_PATH),
+            ]
+            res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+            if res.returncode != 0:
+                # Portable fallback without host-specific -march=native / -mavx2 flags
+                fallback_cmd = [
+                    gpp,
+                    "-O3",
+                    "-std=c++20",
+                    "-fopenmp",
+                    "-shared",
+                    "-fPIC",
+                    str(_CPP_SRC),
+                    "-o",
+                    str(_LIB_PATH),
+                ]
+                subprocess.run(fallback_cmd, capture_output=True, text=True, check=True)
+    return _LIB_PATH
+
+
+def get_native_library() -> ctypes.CDLL:
+    """Load and configure ctypes signatures for libsmoke_fire_solver.so."""
+    global _LIB
+    if _LIB is not None:
+        return _LIB
+
+    lib_path = _ensure_compiled_library()
+    if not lib_path.exists():
+        raise RuntimeError(f"Missing native solver binary: {lib_path}")
+
+    # Prevent GCC OpenMP busy-wait spinning from contending with Blender's TBB thread pool
+    os.environ.setdefault("GOMP_SPINCOUNT", "0")
+    os.environ.setdefault("OMP_WAIT_POLICY", "PASSIVE")
+
+    lib = ctypes.CDLL(str(lib_path))
+    lib.sf_create.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int]
+    lib.sf_create.restype = ctypes.c_void_p
+    lib.sf_destroy.argtypes = [ctypes.c_void_p]
+    lib.sf_destroy.restype = None
+    lib.sf_reset.argtypes = [ctypes.c_void_p]
+    lib.sf_reset.restype = None
+    lib.sf_get_dims.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int)]
+    lib.sf_get_dims.restype = None
+    lib.sf_set_solid_mask.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint8)]
+    lib.sf_set_solid_mask.restype = None
+    lib.sf_set_emitter_mask.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint8)]
+    lib.sf_set_emitter_mask.restype = None
+    lib.sf_set_solid_velocity.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_float),
+        ctypes.POINTER(ctypes.c_float),
+        ctypes.POINTER(ctypes.c_float),
+    ]
+    lib.sf_set_solid_velocity.restype = None
+    lib.sf_set_burnable_mask.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint8), ctypes.c_float]
+    lib.sf_set_burnable_mask.restype = None
+    lib.sf_shift_voxels.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int]
+    lib.sf_shift_voxels.restype = None
+    lib.sf_get_flame_light_info.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_float)]
+    lib.sf_get_flame_light_info.restype = None
+    lib.sf_set_curve_guide.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_float),
+        ctypes.c_int,
+        ctypes.POINTER(ctypes.c_float),
+        ctypes.c_float,
+        ctypes.c_float,
+        ctypes.c_int,
+    ]
+    lib.sf_set_curve_guide.restype = None
+    lib.sf_step.argtypes = [ctypes.c_void_p, ctypes.POINTER(SolverParams), ctypes.POINTER(ctypes.c_int)]
+    lib.sf_step.restype = None
+    lib.sf_pack_active_bbox.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_int),
+        ctypes.POINTER(ctypes.c_float),
+        ctypes.POINTER(ctypes.c_float),
+        ctypes.c_int,
+    ]
+    lib.sf_pack_active_bbox.restype = None
+    lib.sf_pack_active_bbox_upres2x.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_int),
+        ctypes.POINTER(ctypes.c_int),
+        ctypes.POINTER(ctypes.c_float),
+        ctypes.POINTER(ctypes.c_float),
+        ctypes.c_int,
+        ctypes.c_float,
+    ]
+    lib.sf_pack_active_bbox_upres2x.restype = None
+    lib.sf_pack_active_bbox_rgba.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_int),
+        ctypes.POINTER(ctypes.c_int),
+        ctypes.POINTER(ctypes.c_float),
+        ctypes.c_int,
+        ctypes.c_float,
+    ]
+    lib.sf_pack_active_bbox_rgba.restype = None
+
+    for getter in (
+        "sf_get_density",
+        "sf_get_temperature",
+        "sf_get_flame",
+        "sf_get_fuel",
+        "sf_get_packed_dft",
+        "sf_get_velocity_x",
+        "sf_get_velocity_y",
+        "sf_get_velocity_z",
+        "sf_get_packed_particles",
+        "sf_get_packed_particle_velocities",
+        "sf_get_packed_particle_temps",
+        "sf_get_packed_rest",
+        "sf_get_divergence",
+    ):
+        fn = getattr(lib, getter)
+        fn.argtypes = [ctypes.c_void_p]
+        fn.restype = ctypes.POINTER(ctypes.c_float)
+
+    for int_getter in (
+        "sf_get_particle_count",
+        "sf_get_active_tile_count",
+        "sf_get_total_tile_count",
+    ):
+        fn_i = getattr(lib, int_getter)
+        fn_i.argtypes = [ctypes.c_void_p]
+        fn_i.restype = ctypes.c_int32
+
+    lib.sf_backend_info.argtypes = []
+    lib.sf_backend_info.restype = ctypes.c_char_p
+
+    _LIB = lib
+    return lib
+
+
+def get_backend_info() -> str:
+    """Return compiled native backend SIMD/OpenMP description."""
+    try:
+        raw = get_native_library().sf_backend_info()
+        return raw.decode("utf-8") if raw else "C++ Native"
+    except Exception as exc:
+        return f"Unavailable ({exc})"
+
+
+def snap8(value: float, low: int = 16, high: int = 128) -> int:
+    """Snap voxel axis count up/nearest to a multiple of 8 within [low, high]."""
+    rounded = int((round(value) + 4) // 8) * 8
+    return max(low, min(high, rounded))
+
+
+def compute_cubic_dims(resolution: int, domain_size: Tuple[float, float, float]) -> Tuple[int, int, int, float]:
+    """Compute cubic-voxel (nx, ny, nz, dx) dimensions from base X resolution & domain size."""
+    sx = max(0.25, float(domain_size[0]))
+    sy = max(0.25, float(domain_size[1]))
+    sz = max(0.25, float(domain_size[2]))
+    nx = snap8(resolution, 16, 128)
+    dx = sx / float(nx)
+    ny = snap8(sy / dx, 16, 128)
+    nz = snap8(sz / dx, 16, 128)
+    return nx, ny, nz, dx
+
+
+class VoxelSmokeFireEngine:
+    """Per-node stateful C++ voxel solver with zero-copy interleaved float32 output."""
+
+    def __init__(self, uid: str, nx: int = 40, ny: int = 40, nz: int = 56) -> None:
+        self.uid = "".join(ch if ch.isalnum() or ch in ("_", "-") else "_" for ch in uid)
+        self._lib = get_native_library()
+        self._handle: Optional[int] = None
+        self._bbox = (ctypes.c_int * 6)()
+        self.last_bbox: Tuple[int, int, int, int, int, int] = (0, 0, 0, 0, 0, 0)
+        self.last_frame: int = -1
+        self.dom_offset_voxels = [0, 0, 0]
+        self._light_buf = (ctypes.c_float * 4)()
+        self._alloc_and_bind(int(nx), int(ny), int(nz))
+
+    def _alloc_and_bind(self, nx: int, ny: int, nz: int) -> None:
+        if self._handle:
+            self._lib.sf_destroy(self._handle)
+        self._handle = self._lib.sf_create(int(nx), int(ny), int(nz))
+        dims_arr = (ctypes.c_int * 3)()
+        self._lib.sf_get_dims(self._handle, dims_arr)
+        self.nx = int(dims_arr[0])
+        self.ny = int(dims_arr[1])
+        self.nz = int(dims_arr[2])
+        self._total = self.nx * self.ny * self.nz
+        self._density = self._wrap_view(self._lib.sf_get_density(self._handle))
+        self._temperature = self._wrap_view(self._lib.sf_get_temperature(self._handle))
+        self._flame = self._wrap_view(self._lib.sf_get_flame(self._handle))
+        self._vel_x = self._wrap_view(self._lib.sf_get_velocity_x(self._handle))
+        self._vel_y = self._wrap_view(self._lib.sf_get_velocity_y(self._handle))
+        self._vel_z = self._wrap_view(self._lib.sf_get_velocity_z(self._handle))
+        self._packed_dft = self._wrap_view_1d(self._lib.sf_get_packed_dft(self._handle), self._total * 3)
+        self._packed_particles = self._wrap_view_1d(self._lib.sf_get_packed_particles(self._handle), 512 * 3).reshape((512, 3))
+        self._packed_particle_vel = self._wrap_view_1d(
+            self._lib.sf_get_packed_particle_velocities(self._handle), 512 * 3
+        ).reshape((512, 3))
+        self._packed_particle_temps = self._wrap_view_1d(self._lib.sf_get_packed_particle_temps(self._handle), 512)
+        self._divergence = self._wrap_view(self._lib.sf_get_divergence(self._handle))
+        self._packed_rest: Optional[np.ndarray] = None
+        self.dom_offset_voxels = [0, 0, 0]
+        self.last_bbox = (0, 0, 0, 0, 0, 0)
+        self.last_frame = -1
+
+    def _wrap_view_1d(self, ptr: ctypes.POINTER(ctypes.c_float), count: int) -> np.ndarray:
+        buf = (ctypes.c_float * count).from_address(ctypes.addressof(ptr.contents))
+        return np.frombuffer(buf, dtype=np.float32)
+
+    def _wrap_view(self, ptr: ctypes.POINTER(ctypes.c_float)) -> np.ndarray:
+        return self._wrap_view_1d(ptr, self._total).reshape((self.nx, self.ny, self.nz))
+
+    def reset(self) -> None:
+        if self._handle:
+            self._lib.sf_reset(self._handle)
+        self.dom_offset_voxels = [0, 0, 0]
+        self.last_bbox = (0, 0, 0, 0, 0, 0)
+        self.last_frame = -1
+
+    def set_solid_velocity(self, vx: np.ndarray, vy: np.ndarray, vz: np.ndarray) -> None:
+        if not self._handle or vx is None or vy is None or vz is None:
+            return
+        ax = np.ascontiguousarray(vx, dtype=np.float32).ravel()
+        ay = np.ascontiguousarray(vy, dtype=np.float32).ravel()
+        az = np.ascontiguousarray(vz, dtype=np.float32).ravel()
+        if ax.size == self._total and ay.size == self._total and az.size == self._total:
+            self._lib.sf_set_solid_velocity(
+                self._handle,
+                ax.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                ay.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                az.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            )
+
+    def set_burnable_mask(self, mask: Optional[np.ndarray], initial_fuel: float = 3.2) -> None:
+        if not self._handle:
+            return
+        if mask is None:
+            self._lib.sf_set_burnable_mask(
+                self._handle, ctypes.POINTER(ctypes.c_uint8)(), ctypes.c_float(float(initial_fuel))
+            )
+            return
+        arr = np.ascontiguousarray(mask, dtype=np.uint8).ravel()
+        if arr.size == self._total:
+            self._lib.sf_set_burnable_mask(
+                self._handle, arr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)), ctypes.c_float(float(initial_fuel))
+            )
+
+    def shift_voxels(self, sx: int, sy: int, sz: int) -> None:
+        if not self._handle or (sx == 0 and sy == 0 and sz == 0):
+            return
+        self._lib.sf_shift_voxels(self._handle, int(sx), int(sy), int(sz))
+        self.dom_offset_voxels[0] += int(sx)
+        self.dom_offset_voxels[1] += int(sy)
+        self.dom_offset_voxels[2] += int(sz)
+        x0, y0, z0, x1, y1, z1 = self.last_bbox
+        if x1 > x0 and y1 > y0 and z1 > z0:
+            self.last_bbox = (
+                max(0, min(self.nx - 1, x0 - int(sx))),
+                max(0, min(self.ny - 1, y0 - int(sy))),
+                max(0, min(self.nz - 1, z0 - int(sz))),
+                max(1, min(self.nx, x1 - int(sx))),
+                max(1, min(self.ny, y1 - int(sy))),
+                max(1, min(self.nz, z1 - int(sz))),
+            )
+
+    def set_solid_mask(self, mask: np.ndarray) -> None:
+        if not self._handle or mask is None:
+            return
+        arr = np.ascontiguousarray(mask, dtype=np.uint8).ravel()
+        if arr.size == self._total:
+            self._lib.sf_set_solid_mask(self._handle, arr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)))
+
+    def set_emitter_mask(self, mask: np.ndarray) -> None:
+        if not self._handle or mask is None:
+            return
+        arr = np.ascontiguousarray(mask, dtype=np.uint8).ravel()
+        if arr.size == self._total:
+            self._lib.sf_set_emitter_mask(self._handle, arr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)))
+
+    def set_curve_guide(
+        self,
+        pts_and_tans: Optional[np.ndarray],
+        dom_min: Tuple[float, float, float],
+        dx: float,
+        tube_radius: float,
+        cyclic: bool = False,
+    ) -> None:
+        if not self._handle:
+            return
+        dmin_arr = (ctypes.c_float * 3)(float(dom_min[0]), float(dom_min[1]), float(dom_min[2]))
+        if pts_and_tans is None or pts_and_tans.size == 0:
+            self._lib.sf_set_curve_guide(
+                self._handle,
+                ctypes.POINTER(ctypes.c_float)(),
+                0,
+                dmin_arr,
+                ctypes.c_float(float(dx)),
+                ctypes.c_float(float(tube_radius)),
+                0,
+            )
+            return
+        arr = np.ascontiguousarray(pts_and_tans, dtype=np.float32)
+        cnt = int(arr.shape[0]) if arr.ndim == 2 and arr.shape[1] == 6 else int(arr.size // 6)
+        self._lib.sf_set_curve_guide(
+            self._handle,
+            arr.ravel().ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            cnt,
+            dmin_arr,
+            ctypes.c_float(float(dx)),
+            ctypes.c_float(float(tube_radius)),
+            1 if cyclic else 0,
+        )
+
+    def resize_if_needed(self, nx: int, ny: int, nz: int) -> None:
+        snapped = (snap8(nx, 16, 128), snap8(ny, 16, 128), snap8(nz, 16, 128))
+        if snapped == (self.nx, self.ny, self.nz):
+            return
+        self._alloc_and_bind(*snapped)
+
+    def step(self, params: SolverParams) -> Tuple[int, int, int, int, int, int]:
+        if not self._handle:
+            return (0, 0, 0, 0, 0, 0)
+        self._lib.sf_step(self._handle, ctypes.byref(params), self._bbox)
+        self.last_bbox = (
+            int(self._bbox[0]),
+            int(self._bbox[1]),
+            int(self._bbox[2]),
+            int(self._bbox[3]),
+            int(self._bbox[4]),
+            int(self._bbox[5]),
+        )
+        self.last_frame = int(params.frame_index)
+        return self.last_bbox
+
+    def get_arrays(self) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Return zero-copy (density, flame, temperature) NumPy array views."""
+        return self._density, self._flame, self._temperature
+
+    def get_packed_dft(self) -> np.ndarray:
+        """Return zero-copy interleaved [density, flame, temperature] float32 flat view."""
+        return self._packed_dft
+
+    def get_velocities(self) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Return zero-copy (vx, vy, vz) NumPy array views."""
+        return self._vel_x, self._vel_y, self._vel_z
+
+    def get_particles(self) -> np.ndarray:
+        """Return (active_count, 3) normalized [0..1] domain coordinates of fluid-advected particles."""
+        if not self._handle:
+            return np.empty((0, 3), dtype=np.float32)
+        cnt = int(self._lib.sf_get_particle_count(self._handle))
+        if cnt <= 0:
+            return np.empty((0, 3), dtype=np.float32)
+        return self._packed_particles[: min(512, cnt)]
+
+    def get_particle_velocities(self) -> np.ndarray:
+        """Return (active_count, 3) world-space velocity vectors (vx, vy, vz) of fluid-advected particles."""
+        if not self._handle:
+            return np.empty((0, 3), dtype=np.float32)
+        cnt = int(self._lib.sf_get_particle_count(self._handle))
+        if cnt <= 0:
+            return np.empty((0, 3), dtype=np.float32)
+        return self._packed_particle_vel[: min(512, cnt)]
+
+    def get_particle_temps(self) -> np.ndarray:
+        """Return (active_count,) normalized [0..1] particle heat for cooling blackbody ember shaders."""
+        if not self._handle:
+            return np.empty((0,), dtype=np.float32)
+        cnt = int(self._lib.sf_get_particle_count(self._handle))
+        if cnt <= 0:
+            return np.empty((0,), dtype=np.float32)
+        return self._packed_particle_temps[: min(512, cnt)]
+
+    def get_flame_light_info(self) -> Tuple[float, float, float, float]:
+        """Return normalized centroid (cx, cy, cz) and integrated luminosity power for Auto Fire Light."""
+        if not self._handle:
+            return (0.5, 0.5, 0.25, 0.0)
+        self._lib.sf_get_flame_light_info(self._handle, self._light_buf)
+        return (
+            float(self._light_buf[0]),
+            float(self._light_buf[1]),
+            float(self._light_buf[2]),
+            float(self._light_buf[3]),
+        )
+
+    def get_packed_rest(self) -> np.ndarray:
+        """Return zero-copy interleaved [rx, ry, rz] float32 flow-advected rest coordinates."""
+        if not self._handle:
+            return np.empty((0,), dtype=np.float32)
+        if self._packed_rest is None:
+            ptr = self._lib.sf_get_packed_rest(self._handle)
+            self._packed_rest = self._wrap_view_1d(ptr, self._total * 3)
+        return self._packed_rest
+
+    def get_divergence(self) -> np.ndarray:
+        """Return zero-copy divergence field view."""
+        return self._divergence
+
+    def get_sparse_tile_stats(self) -> Tuple[int, int]:
+        """Return (active_tiles, total_tiles) for sparse 8x8x8 monitoring."""
+        if not self._handle:
+            return (0, 0)
+        return (
+            int(self._lib.sf_get_active_tile_count(self._handle)),
+            int(self._lib.sf_get_total_tile_count(self._handle)),
+        )
+
+    def pack_active_bbox(
+        self,
+        bbox: Tuple[int, int, int, int, int, int],
+        out_dft: np.ndarray,
+        out_rest: Optional[np.ndarray] = None,
+        pack_rest: bool = False,
+    ) -> None:
+        """Pack ONLY active-bbox voxels (bx*by*bz*3 floats) into contiguous output pool buffers."""
+        if not self._handle:
+            return
+        bx_arr = (ctypes.c_int * 6)(*(int(v) for v in bbox))
+        rest_ptr = (
+            out_rest.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+            if (pack_rest and out_rest is not None)
+            else ctypes.POINTER(ctypes.c_float)()
+        )
+        self._lib.sf_pack_active_bbox(
+            self._handle,
+            bx_arr,
+            out_dft.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            rest_ptr,
+            1 if pack_rest else 0,
+        )
+
+    def pack_active_bbox_upres2x(
+        self,
+        bbox: Tuple[int, int, int, int, int, int],
+        out_dft2x: np.ndarray,
+        out_rest2x: Optional[np.ndarray] = None,
+        pack_rest: bool = False,
+        wavelet_strength: float = 0.85,
+    ) -> Tuple[int, int, int, int, int, int]:
+        """Synthesize 2x Wavelet Turbulence super-resolved voxels into contiguous pool buffers."""
+        if not self._handle:
+            return (0, 0, 0, 0, 0, 0)
+        bx_in = (ctypes.c_int * 6)(*(int(v) for v in bbox))
+        bx_out = (ctypes.c_int * 6)()
+        rest_ptr = (
+            out_rest2x.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+            if (pack_rest and out_rest2x is not None)
+            else ctypes.POINTER(ctypes.c_float)()
+        )
+        self._lib.sf_pack_active_bbox_upres2x(
+            self._handle,
+            bx_in,
+            bx_out,
+            out_dft2x.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            rest_ptr,
+            1 if pack_rest else 0,
+            ctypes.c_float(float(wavelet_strength)),
+        )
+        return (int(bx_out[0]), int(bx_out[1]), int(bx_out[2]), int(bx_out[3]), int(bx_out[4]), int(bx_out[5]))
+
+    def pack_active_bbox_rgba(
+        self,
+        bbox: Tuple[int, int, int, int, int, int],
+        out_rgba: np.ndarray,
+        upres_2x: bool = False,
+        wavelet_strength: float = 1.0,
+    ) -> Tuple[int, int, int]:
+        """Pack active-bbox voxels in Z-Y-X RGBA float32 order for direct 3D GPUTexture upload."""
+        if not self._handle:
+            return (0, 0, 0)
+        bx_in = (ctypes.c_int * 6)(*(int(v) for v in bbox))
+        dims_out = (ctypes.c_int * 3)()
+        self._lib.sf_pack_active_bbox_rgba(
+            self._handle,
+            bx_in,
+            dims_out,
+            out_rgba.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            1 if upres_2x else 0,
+            ctypes.c_float(float(wavelet_strength)),
+        )
+        return (int(dims_out[0]), int(dims_out[1]), int(dims_out[2]))
+
+    def cleanup(self) -> None:
+        self._density = None  # type: ignore[assignment]
+        self._temperature = None  # type: ignore[assignment]
+        self._flame = None  # type: ignore[assignment]
+        self._vel_x = None  # type: ignore[assignment]
+        self._vel_y = None  # type: ignore[assignment]
+        self._vel_z = None  # type: ignore[assignment]
+        self._packed_dft = None  # type: ignore[assignment]
+        self._packed_rest = None
+        self._divergence = None  # type: ignore[assignment]
+        self._packed_particles = None  # type: ignore[assignment]
+        self._packed_particle_vel = None  # type: ignore[assignment]
+        self._packed_particle_temps = None  # type: ignore[assignment]
+        if getattr(self, "_handle", None):
+            try:
+                self._lib.sf_destroy(self._handle)
+            except Exception:
+                pass
+            self._handle = None
+
+    def __del__(self) -> None:
+        self.cleanup()
