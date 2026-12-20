@@ -237,6 +237,7 @@ inline __m256 mm256_tri_d_ps(__m256 x) noexcept {
 
 struct SmokeFireSolver {
     int nx = 0, ny = 0, nz = 0;
+    int origin_x = 0, origin_y = 0, origin_z = 0;
     int tx = 0, ty = 0, tz = 0, ntiles = 0;
     size_t n = 0;
 
@@ -273,6 +274,10 @@ struct SmokeFireSolver {
     int last_col_shape = -1;
     int last_close_floor = -1;
     int last_boundary_flags = -1;
+    bool has_world_floor = false;
+    int world_floor_vz = 0;
+    int last_world_floor_enabled = -1;
+    int last_world_floor_vz = 0;
     bool tiles_need_full_scan = true;
     bool mg_has_any_solid = true;
     float last_col_min[3] = {0.0f, 0.0f, 0.0f};
@@ -292,8 +297,11 @@ struct SmokeFireSolver {
 
     MultigridLevel mg[3];
 
+    static inline int snap8(int val) noexcept {
+        return std::clamp(((val + 7) & ~7), 16, 256);
+    }
+
     SmokeFireSolver(int in_nx, int in_ny, int in_nz) {
-        auto snap8 = [](int val) { return std::clamp(((val + 7) & ~7), 16, 128); };
         nx = snap8(in_nx);
         ny = snap8(in_ny);
         nz = snap8(in_nz);
@@ -632,21 +640,266 @@ struct SmokeFireSolver {
         }
         std::fill(tile_prev.begin(), tile_prev.end(), 1);
         tiles_need_full_scan = true;
+        origin_x += sx;
+        origin_y += sy;
+        origin_z += sz;
+        last_world_floor_enabled = -1;
 
         const float dx_norm = static_cast<float>(sx) / static_cast<float>(nx);
         const float dy_norm = static_cast<float>(sy) / static_cast<float>(ny);
         const float dz_norm = static_cast<float>(sz) / static_cast<float>(nz);
+        int out_n = 0;
         for (int k = 0; k < kMaxParticles; ++k) {
             auto& pt = particles[k];
             if (pt.age >= pt.max_age || pt.max_age <= 0.0f) continue;
             pt.x -= dx_norm;
             pt.y -= dy_norm;
             pt.z -= dz_norm;
-            if (pt.x < 0.01f || pt.x > 0.99f || pt.y < 0.01f || pt.y > 0.99f || pt.z < 0.01f || pt.z > 0.99f) {
+            if (pt.x < 0.005f || pt.x > 0.995f || pt.y < 0.005f || pt.y > 0.995f || pt.z < 0.005f || pt.z > 0.995f) {
                 pt.age = pt.max_age;
+                continue;
             }
+            const size_t p3 = static_cast<size_t>(out_n) * 3;
+            packed_particles.ptr[p3 + 0] = pt.x;
+            packed_particles.ptr[p3 + 1] = pt.y;
+            packed_particles.ptr[p3 + 2] = pt.z;
+            packed_particle_vel.ptr[p3 + 0] = pt.vx;
+            packed_particle_vel.ptr[p3 + 1] = pt.vy;
+            packed_particle_vel.ptr[p3 + 2] = pt.vz;
+            packed_particle_temp.ptr[out_n] = std::clamp((pt.temp_k - 360.0f) * (1.0f / 2600.0f), 0.0f, 1.0f);
+            ++out_n;
         }
+        active_particle_count = out_n;
+        flame_light_info[0] = std::clamp(flame_light_info[0] - dx_norm, 0.0f, 1.0f);
+        flame_light_info[1] = std::clamp(flame_light_info[1] - dy_norm, 0.0f, 1.0f);
+        flame_light_info[2] = std::clamp(flame_light_info[2] - dz_norm, 0.0f, 1.0f);
         packed_dft.fill(0.0f);
+    }
+
+    void set_origin(int ox, int oy, int oz) {
+        if (origin_x != ox || origin_y != oy || origin_z != oz) {
+            origin_x = ox;
+            origin_y = oy;
+            origin_z = oz;
+            last_world_floor_enabled = -1;
+        }
+    }
+
+    void set_world_floor(int enabled, int floor_vz) {
+        const bool en = (enabled != 0);
+        if (has_world_floor != en || world_floor_vz != floor_vz) {
+            has_world_floor = en;
+            world_floor_vz = floor_vz;
+            last_world_floor_enabled = -1;
+            tiles_need_full_scan = true;
+        }
+    }
+
+    // Domain-less dynamic world-space resize & re-origin preserving all voxel fields & particles.
+    // Convention: new_origin = old_origin + (shift_x, shift_y, shift_z);
+    // dst(x, y, z) copies from src(x + shift_x, y + shift_y, z + shift_z).
+    void reframe(int in_nx, int in_ny, int in_nz, int shift_x, int shift_y, int shift_z) {
+        const int new_nx = snap8(in_nx);
+        const int new_ny = snap8(in_ny);
+        const int new_nz = snap8(in_nz);
+        if (new_nx == nx && new_ny == ny && new_nz == nz) {
+            if (shift_x != 0 || shift_y != 0 || shift_z != 0) {
+                shift_voxels(shift_x, shift_y, shift_z);
+            }
+            return;
+        }
+
+        const int old_nx = nx, old_ny = ny, old_nz = nz;
+        const size_t old_n = n;
+        const size_t new_n = static_cast<size_t>(new_nx) * static_cast<size_t>(new_ny) * static_cast<size_t>(new_nz);
+        const size_t old_sx = static_cast<size_t>(old_ny) * static_cast<size_t>(old_nz);
+        const size_t old_sy = static_cast<size_t>(old_nz);
+        const size_t new_sx = static_cast<size_t>(new_ny) * static_cast<size_t>(new_nz);
+        const size_t new_sy = static_cast<size_t>(new_nz);
+
+        const int dx0 = std::max(0, -shift_x);
+        const int dx1 = std::min(new_nx, old_nx - shift_x);
+        const int dy0 = std::max(0, -shift_y);
+        const int dy1 = std::min(new_ny, old_ny - shift_y);
+        const int dz0 = std::max(0, -shift_z);
+        const int dz1 = std::min(new_nz, old_nz - shift_z);
+        const bool has_overlap = (dx0 < dx1 && dy0 < dy1 && dz0 < dz1);
+        const size_t copy_z = has_overlap ? static_cast<size_t>(dz1 - dz0) : 0ULL;
+
+        auto remap_buffer = [&](AlignedFloatBuffer& buf, float fill_val) {
+            AlignedFloatBuffer next;
+            next.resize(new_n, fill_val);
+            if (has_overlap && buf.count == old_n) {
+                const float* __restrict src = buf.ptr;
+                float* __restrict dst = next.ptr;
+#if defined(_OPENMP)
+                #pragma omp parallel for collapse(2) schedule(static) if ((dx1 - dx0) * (dy1 - dy0) > 128)
+#endif
+                for (int x = dx0; x < dx1; ++x) {
+                    for (int y = dy0; y < dy1; ++y) {
+                        const size_t d_off = static_cast<size_t>(x) * new_sx + static_cast<size_t>(y) * new_sy +
+                                             static_cast<size_t>(dz0);
+                        const size_t s_off = static_cast<size_t>(x + shift_x) * old_sx +
+                                             static_cast<size_t>(y + shift_y) * old_sy +
+                                             static_cast<size_t>(dz0 + shift_z);
+                        std::memcpy(dst + d_off, src + s_off, copy_z * sizeof(float));
+                    }
+                }
+            }
+            buf = std::move(next);
+        };
+
+        remap_buffer(density, 0.0f);
+        remap_buffer(fuel, 0.0f);
+        remap_buffer(temp, kAmbientTemp);
+        remap_buffer(flame, 0.0f);
+        remap_buffer(u, 0.0f);
+        remap_buffer(v, 0.0f);
+        remap_buffer(w, 0.0f);
+
+        if (surface_fuel.count == old_n) {
+            remap_buffer(surface_fuel, 0.0f);
+            remap_buffer(surface_fuel0, 0.0f);
+        }
+
+        const bool had_rest = (rest_initialized && rest_x.count == old_n);
+        if (had_rest) {
+            AlignedFloatBuffer nrx, nry, nrz;
+            nrx.resize(new_n, 0.0f);
+            nry.resize(new_n, 0.0f);
+            nrz.resize(new_n, 0.0f);
+            const float inv_nx = 1.0f / static_cast<float>(new_nx);
+            const float inv_ny = 1.0f / static_cast<float>(new_ny);
+            const float inv_nz = 1.0f / static_cast<float>(new_nz);
+#if defined(_OPENMP)
+            #pragma omp parallel for collapse(2) schedule(static)
+#endif
+            for (int x = 0; x < new_nx; ++x) {
+                for (int y = 0; y < new_ny; ++y) {
+                    const float rx_def = (static_cast<float>(x) + 0.5f) * inv_nx;
+                    const float ry_def = (static_cast<float>(y) + 0.5f) * inv_ny;
+                    const size_t row = static_cast<size_t>(x) * new_sx + static_cast<size_t>(y) * new_sy;
+                    for (int z = 0; z < new_nz; ++z) {
+                        const size_t i = row + static_cast<size_t>(z);
+                        nrx.ptr[i] = rx_def;
+                        nry.ptr[i] = ry_def;
+                        nrz.ptr[i] = (static_cast<float>(z) + 0.5f) * inv_nz;
+                    }
+                }
+            }
+            if (has_overlap) {
+#if defined(_OPENMP)
+                #pragma omp parallel for collapse(2) schedule(static) if ((dx1 - dx0) * (dy1 - dy0) > 128)
+#endif
+                for (int x = dx0; x < dx1; ++x) {
+                    for (int y = dy0; y < dy1; ++y) {
+                        const size_t d_off = static_cast<size_t>(x) * new_sx + static_cast<size_t>(y) * new_sy +
+                                             static_cast<size_t>(dz0);
+                        const size_t s_off = static_cast<size_t>(x + shift_x) * old_sx +
+                                             static_cast<size_t>(y + shift_y) * old_sy +
+                                             static_cast<size_t>(dz0 + shift_z);
+                        std::memcpy(nrx.ptr + d_off, rest_x.ptr + s_off, copy_z * sizeof(float));
+                        std::memcpy(nry.ptr + d_off, rest_y.ptr + s_off, copy_z * sizeof(float));
+                        std::memcpy(nrz.ptr + d_off, rest_z.ptr + s_off, copy_z * sizeof(float));
+                    }
+                }
+            }
+            rest_x = std::move(nrx);
+            rest_y = std::move(nry);
+            rest_z = std::move(nrz);
+            rest_x0.resize(new_n, 0.0f);
+            rest_y0.resize(new_n, 0.0f);
+            rest_z0.resize(new_n, 0.0f);
+            packed_rest.resize(new_n * 3, 0.0f);
+        } else {
+            rest_initialized = false;
+        }
+
+        nx = new_nx;
+        ny = new_ny;
+        nz = new_nz;
+        tx = nx >> 3;
+        ty = ny >> 3;
+        tz = nz >> 3;
+        ntiles = tx * ty * tz;
+        n = new_n;
+        origin_x += shift_x;
+        origin_y += shift_y;
+        origin_z += shift_z;
+
+        u0.resize(n, 0.0f);
+        v0.resize(n, 0.0f);
+        w0.resize(n, 0.0f);
+        density0.resize(n, 0.0f);
+        fuel0.resize(n, 0.0f);
+        temp0.resize(n, kAmbientTemp);
+        curl_x.resize(n, 0.0f);
+        curl_y.resize(n, 0.0f);
+        curl_z.resize(n, 0.0f);
+        curl_mag.resize(n, 0.0f);
+        expansion.resize(n, 0.0f);
+        packed_dft.resize(n * 3, 0.0f);
+
+        tile_active.assign(ntiles, 0);
+        tile_dilated.assign(ntiles, 0);
+        tile_prev.assign(ntiles, 1);
+        active_tile_list.clear();
+        active_tile_list.reserve(ntiles);
+
+        mg[0].init(nx, ny, nz);
+        mg[1].init(nx / 2, ny / 2, nz / 2);
+        mg[2].init(nx / 4, ny / 4, nz / 4);
+        custom_solid.assign(n, 0);
+        emitter_mask.assign(n, 0);
+        if (solid_vx.count > 0) {
+            solid_vx.resize(n, 0.0f);
+            solid_vy.resize(n, 0.0f);
+            solid_vz.resize(n, 0.0f);
+        }
+        if (curve_w.count > 0) {
+            curve_w.fill(0.0f);
+            for (int k = 0; k < 6; ++k) curve_bbox[k] = 0;
+        }
+
+        const float old_nx_f = static_cast<float>(old_nx);
+        const float old_ny_f = static_cast<float>(old_ny);
+        const float old_nz_f = static_cast<float>(old_nz);
+        const float inv_new_nx = 1.0f / static_cast<float>(new_nx);
+        const float inv_new_ny = 1.0f / static_cast<float>(new_ny);
+        const float inv_new_nz = 1.0f / static_cast<float>(new_nz);
+        int out_n = 0;
+        for (int k = 0; k < kMaxParticles; ++k) {
+            auto& pt = particles[k];
+            if (pt.age >= pt.max_age || pt.max_age <= 0.0f) continue;
+            pt.x = (pt.x * old_nx_f - static_cast<float>(shift_x)) * inv_new_nx;
+            pt.y = (pt.y * old_ny_f - static_cast<float>(shift_y)) * inv_new_ny;
+            pt.z = (pt.z * old_nz_f - static_cast<float>(shift_z)) * inv_new_nz;
+            if (pt.x < 0.005f || pt.x > 0.995f || pt.y < 0.005f || pt.y > 0.995f || pt.z < 0.005f || pt.z > 0.995f) {
+                pt.age = pt.max_age;
+                continue;
+            }
+            const size_t p3 = static_cast<size_t>(out_n) * 3;
+            packed_particles.ptr[p3 + 0] = pt.x;
+            packed_particles.ptr[p3 + 1] = pt.y;
+            packed_particles.ptr[p3 + 2] = pt.z;
+            packed_particle_vel.ptr[p3 + 0] = pt.vx;
+            packed_particle_vel.ptr[p3 + 1] = pt.vy;
+            packed_particle_vel.ptr[p3 + 2] = pt.vz;
+            packed_particle_temp.ptr[out_n] = std::clamp((pt.temp_k - 360.0f) * (1.0f / 2600.0f), 0.0f, 1.0f);
+            ++out_n;
+        }
+        active_particle_count = out_n;
+        flame_light_info[0] = std::clamp((flame_light_info[0] * old_nx_f - static_cast<float>(shift_x)) * inv_new_nx, 0.0f, 1.0f);
+        flame_light_info[1] = std::clamp((flame_light_info[1] * old_ny_f - static_cast<float>(shift_y)) * inv_new_ny, 0.0f, 1.0f);
+        flame_light_info[2] = std::clamp((flame_light_info[2] * old_nz_f - static_cast<float>(shift_z)) * inv_new_nz, 0.0f, 1.0f);
+
+        last_has_collider = -1;
+        last_col_shape = -1;
+        last_close_floor = -1;
+        last_boundary_flags = -1;
+        last_world_floor_enabled = -1;
+        tiles_need_full_scan = true;
+        mg_has_any_solid = true;
     }
 
     void reset() {
@@ -687,6 +940,7 @@ struct SmokeFireSolver {
         last_col_shape = -1;
         last_close_floor = -1;
         last_boundary_flags = -1;
+        last_world_floor_enabled = -1;
         tiles_need_full_scan = true;
         mg_has_any_solid = true;
         for (auto& lvl : mg) {
@@ -703,7 +957,8 @@ struct SmokeFireSolver {
 
     void apply_domain_boundaries(const SolverParams& p) {
         const int bf = effective_boundary_flags(p);
-        if (bf == 0) return;
+        const bool wf_active = has_world_floor && (p.close_floor != 0 || (p.boundary_flags & 16) != 0);
+        if (bf == 0 && !wf_active) return;
         uint8_t* __restrict s0 = mg[0].solid.data();
         const size_t sx = static_cast<size_t>(ny) * static_cast<size_t>(nz);
         const size_t sy = static_cast<size_t>(nz);
@@ -731,7 +986,17 @@ struct SmokeFireSolver {
             for (int x = 0; x < nx; ++x)
                 for (int z = 0; z < nz; ++z) clear_cell(static_cast<size_t>(x) * sx + yoff + static_cast<size_t>(z));
         }
-        if (bf & 16) {
+        if (wf_active) {
+            const int local_fz = world_floor_vz - origin_z;
+            if (local_fz >= 0) {
+                const int zmax = std::min(nz - 1, local_fz);
+                for (int x = 0; x < nx; ++x)
+                    for (int y = 0; y < ny; ++y) {
+                        const size_t row = static_cast<size_t>(x) * sx + static_cast<size_t>(y) * sy;
+                        for (int z = 0; z <= zmax; ++z) clear_cell(row + static_cast<size_t>(z));
+                    }
+            }
+        } else if (bf & 16) {
             for (int x = 0; x < nx; ++x)
                 for (int y = 0; y < ny; ++y) clear_cell(static_cast<size_t>(x) * sx + static_cast<size_t>(y) * sy);
         }
@@ -744,11 +1009,14 @@ struct SmokeFireSolver {
 
     void update_solid_mask(const SolverParams& p) {
         const int eff_bf = effective_boundary_flags(p);
-        if (!p.has_collider && eff_bf == 0 && last_has_collider == 0 && last_boundary_flags == 0) {
+        const int wf_en = (has_world_floor && (p.close_floor != 0 || (p.boundary_flags & 16) != 0)) ? 1 : 0;
+        const int wf_local_z = world_floor_vz - origin_z;
+        if (!p.has_collider && eff_bf == 0 && wf_en == 0 && last_has_collider == 0 && last_boundary_flags == 0 &&
+            last_world_floor_enabled == 0) {
             mg_has_any_solid = false;
             return;
         }
-        mg_has_any_solid = (p.has_collider != 0 || eff_bf != 0);
+        mg_has_any_solid = (p.has_collider != 0 || eff_bf != 0 || (wf_en != 0 && wf_local_z >= 0));
         if (p.has_collider == 2) {
             uint8_t* __restrict s0 = mg[0].solid.data();
             const uint8_t* __restrict cs = custom_solid.data();
@@ -807,12 +1075,15 @@ struct SmokeFireSolver {
             apply_domain_boundaries(p);
             last_close_floor = p.close_floor;
             last_boundary_flags = eff_bf;
+            last_world_floor_enabled = wf_en;
+            last_world_floor_vz = wf_local_z;
             return;
         }
 
         const float col_speed = std::fabs(p.col_vx) + std::fabs(p.col_vy) + std::fabs(p.col_vz);
         if (last_has_collider == p.has_collider && last_col_shape == p.col_shape &&
             last_close_floor == p.close_floor && last_boundary_flags == eff_bf &&
+            last_world_floor_enabled == wf_en && last_world_floor_vz == wf_local_z &&
             std::fabs(last_col_min[0] - p.col_min[0]) < 1e-4f &&
             std::fabs(last_col_min[1] - p.col_min[1]) < 1e-4f &&
             std::fabs(last_col_min[2] - p.col_min[2]) < 1e-4f &&
@@ -826,6 +1097,8 @@ struct SmokeFireSolver {
         last_col_shape = p.col_shape;
         last_close_floor = p.close_floor;
         last_boundary_flags = eff_bf;
+        last_world_floor_enabled = wf_en;
+        last_world_floor_vz = wf_local_z;
         for (int k = 0; k < 3; ++k) {
             last_col_min[k] = p.col_min[k];
             last_col_max[k] = p.col_max[k];
@@ -1701,10 +1974,13 @@ struct SmokeFireSolver {
                         }
                         const float flm_w = std::min(1.0f, 0.25f + 0.75f * (pf[i] + burned * 4.5f));
                         float fl_cur = flm_t * flm_w;
+                        const float gwx = static_cast<float>(origin_x + x);
+                        const float gwy = static_cast<float>(origin_y + y);
+                        const float gwz = static_cast<float>(origin_z + z);
                         if (fire_soot_condense && comb_mode != 2) {
-                            const float tn = fast_tri(static_cast<float>(x) * dist_freq - phase * 1.9f +
-                                                      static_cast<float>(y) * dist_freq + phase * 1.5f -
-                                                      (static_cast<float>(z) * dist_freq - phase * 2.6f) * 1.3f);
+                            const float tn = fast_tri(gwx * dist_freq - phase * 1.9f +
+                                                      gwy * dist_freq + phase * 1.5f -
+                                                      (gwz * dist_freq - phase * 2.6f) * 1.3f);
                             const float tip_mod = std::clamp(0.75f + 1.45f * tn, 0.25f, 1.18f);
                             const float tip_zone = std::max(0.0f, 1.0f - std::min(1.0f, fl_cur * 2.0f));
                             fl_cur *= (1.0f - tip_zone) + tip_zone * tip_mod;
@@ -1720,9 +1996,9 @@ struct SmokeFireSolver {
                         pw[i] += std::max(0.0f, pt[i] - kAmbientTemp) * buoy_coeff - pd[i] * grav_coeff;
                         const float act = std::min(1.0f, pd[i] + pfl[i]);
                         const float tw = turb_scale * act * 0.075f;
-                        const float xc = static_cast<float>(x) * noise_freq + phase;
-                        const float yc = static_cast<float>(y) * noise_freq - phase * 0.7f;
-                        const float zc = static_cast<float>(z) * noise_freq - phase * 1.4f;
+                        const float xc = gwx * noise_freq + phase;
+                        const float yc = gwy * noise_freq - phase * 0.7f;
+                        const float zc = gwz * noise_freq - phase * 1.4f;
                         const float wwgt = 0.25f + 0.75f * act;
                         const float px = fast_tri_d(yc + zc * 1.37f);
                         const float py = fast_tri_d(zc + xc * 1.43f);
@@ -1731,9 +2007,9 @@ struct SmokeFireSolver {
                         float cy_f = 1.37f * px - pz;
                         float cz_f = 1.43f * py - px;
                         if (curl_mul > 0.35f) {
-                            const float xo = static_cast<float>(x) * oct2_freq - phase * 1.15f;
-                            const float yo = static_cast<float>(y) * oct2_freq + phase * 0.95f;
-                            const float zo = static_cast<float>(z) * oct2_freq - phase * 1.85f;
+                            const float xo = gwx * oct2_freq - phase * 1.15f;
+                            const float yo = gwy * oct2_freq + phase * 0.95f;
+                            const float zo = gwz * oct2_freq - phase * 1.85f;
                             const float qx = fast_tri_d(yo + zo * 1.51f);
                             const float qy = fast_tri_d(zo + xo * 1.57f);
                             const float qz = fast_tri_d(xo + yo * 1.47f);
@@ -1746,17 +2022,17 @@ struct SmokeFireSolver {
                         pw[i] += tw * cz_f + wind_dt_z * wwgt;
                         if (rt_scale > 0.0f) {
                             const float rt_t = std::min(1.0f, std::max(0.0f, pt[i] - kAmbientTemp) * (1.0f / 1800.0f)) * act;
-                            const float xd = static_cast<float>(x) * dist_freq - phase * 1.9f;
-                            const float yd = static_cast<float>(y) * dist_freq + phase * 1.5f;
-                            const float zd_rt = static_cast<float>(z) * 0.19f - phase * 1.7f;
+                            const float xd = gwx * dist_freq - phase * 1.9f;
+                            const float yd = gwy * dist_freq + phase * 1.5f;
+                            const float zd_rt = gwz * 0.19f - phase * 1.7f;
                             pu[i] += rt_scale * rt_t * fast_tri(yd + zd_rt);
                             pv[i] += rt_scale * rt_t * fast_tri(xd + zd_rt);
                         }
                         if (dist_scale > 0.0f) {
                             const float dw = dist_scale * std::min(1.0f, pfl[i] * 2.0f + pd[i] * 0.25f);
-                            const float xd = static_cast<float>(x) * dist_freq - phase * 1.9f;
-                            const float yd = static_cast<float>(y) * dist_freq + phase * 1.5f;
-                            const float zd = static_cast<float>(z) * dist_freq - phase * 2.6f;
+                            const float xd = gwx * dist_freq - phase * 1.9f;
+                            const float yd = gwy * dist_freq + phase * 1.5f;
+                            const float zd = gwz * dist_freq - phase * 2.6f;
                             pu[i] += dw * fast_tri(yd + zd * 1.61f);
                             pv[i] += dw * fast_tri(zd + xd * 1.53f);
                             pw[i] += dw * fast_tri(xd + yd * 1.71f);
@@ -1792,8 +2068,8 @@ struct SmokeFireSolver {
                 for (int y = y0; y < y1; ++y) {
                     const size_t row = static_cast<size_t>(x) * sx + static_cast<size_t>(y) * sy;
                     const float l_wave_xy =
-                        fast_tri(static_cast<float>(x) * 0.22f - phase * 0.8f) *
-                        fast_tri(static_cast<float>(y) * 0.22f + phase * 0.65f);
+                        fast_tri(static_cast<float>(origin_x + x) * 0.22f - phase * 0.8f) *
+                        fast_tri(static_cast<float>(origin_y + y) * 0.22f + phase * 0.65f);
                     for (int z = z0; z < z1; ++z) {
                         const size_t i = row + static_cast<size_t>(z);
                         if (ps[i]) continue;
@@ -1804,7 +2080,7 @@ struct SmokeFireSolver {
                         const float gx = (pt[i + sx] - pt[i - sx]) * inv2dx * 0.0006f;
                         const float gy = (pt[i + sy] - pt[i - sy]) * inv2dx * 0.0006f;
                         const float gz = std::max(0.0f, (pt[i] - kAmbientTemp) * 0.00095f);
-                        const float l_wave = 0.45f + 2.4f * (l_wave_xy + 0.5f * fast_tri(static_cast<float>(z) * 0.16f - phase * 1.1f));
+                        const float l_wave = 0.45f + 2.4f * (l_wave_xy + 0.5f * fast_tri(static_cast<float>(origin_z + z) * 0.16f - phase * 1.1f));
                         pu[i] = std::clamp(pu[i] + gx * shred_dt * flm_w, -25.0f, 25.0f);
                         pv[i] = std::clamp(pv[i] + gy * shred_dt * flm_w, -25.0f, 25.0f);
                         pw[i] = std::clamp(pw[i] + gz * l_wave * shred_dt * flm_w, -25.0f, 25.0f);
@@ -1862,7 +2138,7 @@ struct SmokeFireSolver {
                         max_nb = std::max(max_nb, t_read[i + 1]);
 
                         if (max_nb >= ign_t) {
-                            const float wave = 0.65f + 0.70f * fast_tri(static_cast<float>(x) * 0.19f + static_cast<float>(y) * 0.17f - static_cast<float>(p.frame_index) * 0.08f);
+                            const float wave = 0.65f + 0.70f * fast_tri(static_cast<float>(origin_x + x) * 0.19f + static_cast<float>(origin_y + y) * 0.17f - static_cast<float>(p.frame_index) * 0.08f);
                             const float burn = std::min(sf, dt * p.fire_spread * wave * 0.85f);
                             surface_fuel.ptr[i] = std::max(0.0f, sf - burn);
                             fuel.ptr[i] = std::min(6.0f, fuel.ptr[i] + burn * std::max(0.6f, p.fuel_rate) * 2.4f);
@@ -2415,9 +2691,9 @@ struct SmokeFireSolver {
                         const float e_hp = std::fabs(ru[i] - avg_u) + std::fabs(rv[i] - avg_v) + std::fabs(rw[i] - avg_w);
                         const float amp = wav_str * act * std::min(1.8f, 0.25f + e_hp * 2.2f);
 
-                        const float x1c = static_cast<float>(x) * f1 + ph;
-                        const float y1c = static_cast<float>(y) * f1 - ph * 0.8f;
-                        const float z1c = static_cast<float>(z) * f1 - ph * 1.3f;
+                        const float x1c = static_cast<float>(origin_x + x) * f1 + ph;
+                        const float y1c = static_cast<float>(origin_y + y) * f1 - ph * 0.8f;
+                        const float z1c = static_cast<float>(origin_z + z) * f1 - ph * 1.3f;
                         const float ax = fast_tri_d(y1c + z1c * 1.41f);
                         const float ay = fast_tri_d(z1c + x1c * 1.33f);
                         const float az = fast_tri_d(x1c + y1c * 1.27f);
@@ -2425,9 +2701,9 @@ struct SmokeFireSolver {
                         float wy_f = 1.41f * ax - az;
                         float wz_f = 1.33f * ay - ax;
 
-                        const float x2c = static_cast<float>(x) * f2 - ph * 1.7f;
-                        const float y2c = static_cast<float>(y) * f2 + ph * 1.4f;
-                        const float z2c = static_cast<float>(z) * f2 - ph * 2.2f;
+                        const float x2c = static_cast<float>(origin_x + x) * f2 - ph * 1.7f;
+                        const float y2c = static_cast<float>(origin_y + y) * f2 + ph * 1.4f;
+                        const float z2c = static_cast<float>(origin_z + z) * f2 - ph * 2.2f;
                         const float bx_p = fast_tri_d(y2c + z2c * 1.53f);
                         const float by_p = fast_tri_d(z2c + x2c * 1.61f);
                         const float bz_p = fast_tri_d(x2c + y2c * 1.49f);
@@ -3019,7 +3295,9 @@ struct SmokeFireSolver {
                         const float vy1 = s0[i + sy] ? params.col_vy : pv[i + sy];
                         const float vy0 = s0[i - sy] ? params.col_vy : pv[i - sy];
                         const float wz1 = s0[i + 1] ? params.col_vz : pw[i + 1];
-                        const float wz0 = s0[i - 1] ? ((z == 1 && zfloor_closed) ? 0.0f : params.col_vz) : pw[i - 1];
+                        const bool on_floor_below = has_world_floor ? (zfloor_closed && (origin_z + z - 1 <= world_floor_vz))
+                                                                    : (z == 1 && zfloor_closed);
+                        const float wz0 = s0[i - 1] ? (on_floor_below ? 0.0f : params.col_vz) : pw[i - 1];
                         const float div_u = ((ux1 - ux0) + (vy1 - vy0) + (wz1 - wz0)) * inv2dx - pexp[i];
                         rhs0[i] = -div_u;
                         p0[i] *= 0.72f;
@@ -4116,7 +4394,9 @@ struct SmokeFireSolver {
                     float sx_c = cx, sy_c = cy, sz_c = cz;
                     if (wav > 1e-4f && (od > 0.01f || ofl > 0.01f || ot > 340.0f)) {
                         const float ew = std::min(1.0f, ofl * 1.45f + od * 0.35f) * wav * 0.34f;
-                        const float fcx = cx * 0.42f, fcy = cy * 0.42f, fcz = cz * 0.42f;
+                        const float fcx = (cx + static_cast<float>(origin_x)) * 0.42f;
+                        const float fcy = (cy + static_cast<float>(origin_y)) * 0.42f;
+                        const float fcz = (cz + static_cast<float>(origin_z)) * 0.42f;
                         const float n1 = fast_tri_d(fcy + fcz * 1.37f);
                         const float n2 = fast_tri_d(fcz + fcx * 1.43f);
                         const float n3 = fast_tri_d(fcx + fcy * 1.29f);
@@ -4238,7 +4518,9 @@ struct SmokeFireSolver {
                     gather4(cx, cy, cz, od, ofl, ot, ofu);
                     if (wav > 1e-4f && (od > 0.01f || ofl > 0.01f || ot > 340.0f)) {
                         const float ew = std::min(1.0f, ofl * 1.45f + od * 0.35f) * wav * 0.34f;
-                        const float fcx = cx * 0.42f, fcy = cy * 0.42f, fcz = cz * 0.42f;
+                        const float fcx = (cx + static_cast<float>(origin_x)) * 0.42f;
+                        const float fcy = (cy + static_cast<float>(origin_y)) * 0.42f;
+                        const float fcz = (cz + static_cast<float>(origin_z)) * 0.42f;
                         const float n1 = fast_tri_d(fcy + fcz * 1.37f);
                         const float n2 = fast_tri_d(fcz + fcx * 1.43f);
                         const float n3 = fast_tri_d(fcx + fcy * 1.29f);
@@ -4394,6 +4676,29 @@ void sf_set_burnable_mask(void* handle, const uint8_t* mask, float initial_fuel)
 void sf_shift_voxels(void* handle, int sx, int sy, int sz) {
     if (!handle) return;
     static_cast<SmokeFireSolver*>(handle)->shift_voxels(sx, sy, sz);
+}
+
+void sf_reframe(void* handle, int new_nx, int new_ny, int new_nz, int shift_x, int shift_y, int shift_z) {
+    if (!handle) return;
+    static_cast<SmokeFireSolver*>(handle)->reframe(new_nx, new_ny, new_nz, shift_x, shift_y, shift_z);
+}
+
+void sf_set_origin(void* handle, int ox, int oy, int oz) {
+    if (!handle) return;
+    static_cast<SmokeFireSolver*>(handle)->set_origin(ox, oy, oz);
+}
+
+void sf_get_origin(void* handle, int out_origin[3]) {
+    if (!handle || !out_origin) return;
+    auto* s = static_cast<SmokeFireSolver*>(handle);
+    out_origin[0] = s->origin_x;
+    out_origin[1] = s->origin_y;
+    out_origin[2] = s->origin_z;
+}
+
+void sf_set_world_floor(void* handle, int enabled, int floor_voxel_z) {
+    if (!handle) return;
+    static_cast<SmokeFireSolver*>(handle)->set_world_floor(enabled, floor_voxel_z);
 }
 
 float* sf_get_packed_particle_temps(void* handle) {

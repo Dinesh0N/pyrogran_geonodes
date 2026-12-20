@@ -100,7 +100,7 @@ class TestTooltipsCoverage(unittest.TestCase):
         }
 
         self.assertGreaterEqual(len(all_panels), 26)
-        self.assertGreaterEqual(len(all_inputs), 117)
+        self.assertGreaterEqual(len(all_inputs), 115)
         self.assertGreaterEqual(len(all_outputs), 9)
 
         for pnl in sorted(all_panels):

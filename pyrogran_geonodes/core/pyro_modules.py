@@ -23,12 +23,6 @@ _COMBUSTION_ITEMS = (
     ("FEDKIW_FRONT", "Fedkiw Sharp Flame-Front", "High-contrast contour ignition & rapid thermal core"),
 )
 
-_BOUNDARY_ITEMS = (
-    ("OPEN", "All Open", "All 6 domain boundaries allow outflow"),
-    ("CLOSED_FLOOR", "Closed Floor (-Z)", "Impermeable free-slip floor at domain bottom"),
-    ("CLOSED_BOX", "Closed Container (6 Sides)", "All 6 sides collide cleanly inside box"),
-    ("WIND_TUNNEL", "Wind Tunnel (Y/Z Closed)", "Side and floor walls closed, X open for wind tunnel flow"),
-)
 
 _SHAPE_ITEMS = (
     ("AUTO", "Shape: Auto (From Effect)", "Use shape from active effect preset"),
@@ -80,12 +74,6 @@ COMBUSTION_ENUM_TO_INT = {
     "FEDKIW_FRONT": 2,
 }
 
-BOUNDARY_ENUM_TO_FLAGS = {
-    "OPEN": 0,
-    "CLOSED_FLOOR": 16,
-    "CLOSED_BOX": 63,
-    "WIND_TUNNEL": 4 | 8 | 16 | 32,
-}
 
 _MODULE_TYPE_MAP = {
     "PyroSourceNode": "SOURCE",
@@ -510,20 +498,12 @@ class PyroForcesNode(_PyroModuleBase):
 
 
 class PyroDomainNode(_PyroModuleBase):
-    """Domain resolution, Adaptive bounds, Colliders, Sparse Tiles & Boundaries module."""
+    """Domain-less sparse voxel grid sizing, world-space floor, colliders & pressure module."""
 
     bl_idname = "PyroDomainNode"
-    bl_label = "Pyro Domain & Colliders"
+    bl_label = "Pyro Grid & Colliders"
     bl_description = tt.NODE_DESCRIPTIONS["PyroDomainNode"]
-    bl_icon = "CUBE"
-
-    boundary_mode: bpy.props.EnumProperty(
-        name="Domain Boundaries",
-        description="Sets which outer walls of the domain box block flow or let it escape",
-        items=_BOUNDARY_ITEMS,
-        default="OPEN",
-        update=_on_mod_prop_update,
-    )
+    bl_icon = "GRID"
 
     def _prefix(self) -> str:
         return "DOM"
@@ -534,14 +514,13 @@ class PyroDomainNode(_PyroModuleBase):
     def _build_specs(self) -> List[Tuple[str, bool, List[Tuple[str, str, Any, Any, Any]]]]:
         return [
             (
-                "Voxel Grid & Bounds",
+                "Domain-Less Sparse Grid",
                 False,
                 [
-                    ("Resolution", "NodeSocketInt", 48, 16, 128),
+                    ("Voxel Size", "NodeSocketFloat", 0.06, 0.002, 0.5),
+                    ("Grid Padding", "NodeSocketInt", 8, 4, 32),
+                    ("Max Grid Extent", "NodeSocketInt", 128, 32, 256),
                     ("Upres 2x", "NodeSocketBool", False, None, None),
-                    ("Domain Size", "NodeSocketVector", (2.4, 2.4, 3.36), None, None),
-                    ("Domain Offset", "NodeSocketVector", (0.0, 0.0, 1.68), None, None),
-                    ("Adaptive Domain", "NodeSocketBool", False, None, None),
                     ("Sparse Active Tiles", "NodeSocketBool", True, None, None),
                 ],
             ),
@@ -552,6 +531,7 @@ class PyroDomainNode(_PyroModuleBase):
                     ("Collider", "NodeSocketObject", None, None, None),
                     ("Collider Collection", "NodeSocketCollection", None, None, None),
                     ("Close Floor", "NodeSocketBool", False, None, None),
+                    ("Floor Z", "NodeSocketFloat", 0.0, -1000.0, 1000.0),
                 ],
             ),
             (
@@ -561,13 +541,9 @@ class PyroDomainNode(_PyroModuleBase):
                     ("Dual-Rest Flow", "NodeSocketBool", True, None, None),
                     ("Pressure Iterations", "NodeSocketInt", 2, 1, 8),
                     ("Time Scale", "NodeSocketFloat", 1.0, 0.05, 4.0),
-                    ("Show Domain Bounds", "NodeSocketBool", True, None, None),
                 ],
             ),
         ]
-
-    def draw_sidebar(self, context, layout) -> None:
-        layout.prop(self, "boundary_mode", text="Walls")
 
 
 class PyroLookDevNode(_PyroModuleBase):
@@ -772,23 +748,20 @@ def collect_modular_overrides(
                 phys_overrides[nm] = _val(nm)
         elif mtype == "DOMAIN":
             for nm in (
-                "Resolution",
+                "Voxel Size",
+                "Grid Padding",
+                "Max Grid Extent",
                 "Upres 2x",
-                "Domain Size",
-                "Domain Offset",
-                "Adaptive Domain",
                 "Sparse Active Tiles",
                 "Collider",
                 "Collider Collection",
                 "Close Floor",
+                "Floor Z",
                 "Dual-Rest Flow",
                 "Pressure Iterations",
                 "Time Scale",
-                "Show Domain Bounds",
             ):
                 phys_overrides[nm] = _val(nm)
-            bm = getattr(mnode, "boundary_mode", "OPEN")
-            phys_overrides["Boundary Flags"] = BOUNDARY_ENUM_TO_FLAGS.get(bm, 0)
         elif mtype == "LOOKDEV":
             for nm in ("Auto Fire Light", "Fire Light Strength"):
                 phys_overrides[nm] = _val(nm)

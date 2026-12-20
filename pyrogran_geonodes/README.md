@@ -5,10 +5,10 @@ Real-time **Smoke & Fire ONLY** solver add-on for Blender 5.3+ with **zero side 
 ## What You Get in Geometry Nodes (`Shift+A -> Simulation -> Smoke & Fire Solver`)
 
 1. **`Smoke & Fire Solver`** (`PyroSmokeFireSolverNode`):
-   - Standalone single Geometry Node styled like Blender's `XPBD Solver` (no NodeGroup selector clutter).
-   - Backed by compiled C++20 AVX2+FMA+OpenMP (passive scheduling) 3-Level Geometric Multigrid Navier-Stokes + Exothermic Combustion + Fedkiw Vorticity Confinement + Clamped MacCormack advection, streamed zero-temp-file directly into Blender 5.3 OpenVDB volumes via `CubeGridTopology` + `FieldToGrid` (`Volume`, `Density Grid`, `Flame Grid`, `Temperature Grid`).
-2. **`Smoke & Fire Simulation`**:
-   - Clean Geometry Node Group built around `Smoke & Fire Solver`, ready to drive a mesh emitter modifier with auto-assigned `PG_Pyro_Blackbody_Mat` and optional viewport-only Domain Bounds wireframe.
+   - Standalone completely **domain-less** Geometry Node — no domain box setup, size, offset, or wireframe required. Just set physical `Voxel Size` and play; the sparse 3D grid grows, tracks moving emitters across world space, and shrinks automatically in real time.
+   - Backed by compiled C++20 AVX2+FMA+OpenMP 3-Level Geometric Multigrid Navier-Stokes + Exothermic Combustion + Fedkiw Vorticity Confinement + MacCormack/BFECC/Covector advection with zero-popping world-locked noise, streamed directly to the Vulkan/OpenGL 3D GPU raymarcher and Blender 5.3 OpenVDB volumes (`Volume`, `Density Grid`, `Flame Grid`, `Temperature Grid`, `Rest Grid`, `Sparks`).
+2. **`Smoke & Fire Simulation`** & **`Smoke & Fire Modular Pipeline`**:
+   - Ready-to-use Geometry Node setups combining the domain-less `Smoke & Fire Solver` with modular Houdini-style Pyro nodes and Native Blender 5.3 OpenVDB polish, sparks, ash, shockwave, and flame core FX.
 
 ## Quick Compile (Linux)
 

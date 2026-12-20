@@ -1,0 +1,5 @@
+{
+  "name": "Pyrogran Volumetric Solver",
+  "description": "Real-time 3D Eulerian smoke and fire voxel fluid simulator with volumetric blackbody raymarching, modular pyro physics controls, and 22 effect presets.",
+  "requestFramePermissions": []
+}

@@ -37,7 +37,7 @@ def _find_target_solver_for_ui(context) -> Optional[sn.PyroSmokeFireSolverNode]:
 class NODE_MT_pyro_modules(bpy.types.Menu):
     bl_idname = "NODE_MT_pyro_modules"
     bl_label = "Pyro Modules"
-    bl_description = "Add an individual modular Pyro node (Source, Combustion, Shaping, Forces, Domain, Look-Dev)"
+    bl_description = "Add an individual modular Pyro node (Source, Combustion, Shaping, Forces, Grid, Look-Dev)"
 
     def draw(self, _context):
         layout = self.layout
@@ -46,7 +46,7 @@ class NODE_MT_pyro_modules(bpy.types.Menu):
             ("PyroCombustionNode", "Pyro Combustion", "FORCE_TURBULENCE"),
             ("PyroShapingNode", "Pyro Shaping & Algorithms", "MOD_WARP"),
             ("PyroForcesNode", "Pyro Forces & Curve", "FORCE_WIND"),
-            ("PyroDomainNode", "Pyro Domain & Colliders", "CUBE"),
+            ("PyroDomainNode", "Pyro Grid & Colliders", "GRID"),
             ("PyroLookDevNode", "Pyro Look-Dev", "MATERIAL"),
         )
         for kind, text, icon in items:
@@ -155,7 +155,7 @@ class NODE_PT_pyrogran_modular_tools(bpy.types.Panel):
             ("PyroCombustionNode", "Combustion", "FORCE_TURBULENCE"),
             ("PyroShapingNode", "Shaping & Algorithms", "MOD_WARP"),
             ("PyroForcesNode", "Forces & Curve", "FORCE_WIND"),
-            ("PyroDomainNode", "Domain & Colliders", "CUBE"),
+            ("PyroDomainNode", "Grid & Colliders", "GRID"),
             ("PyroLookDevNode", "Look-Dev", "MATERIAL"),
         ):
             op = col_p.operator("pyrogran.add_pyro_module", text=text, icon=icon)

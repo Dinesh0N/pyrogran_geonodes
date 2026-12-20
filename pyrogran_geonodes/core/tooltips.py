@@ -16,7 +16,7 @@ _NUMERIC_SUFFIX_RE = re.compile(r"\.\d{3,}$")
 
 NODE_DESCRIPTIONS: Dict[str, str] = {
     "PyroSmokeFireSolverNode": (
-        "Core C++20 voxel fluid solver; simulates fire, smoke, heat, and sparks in real time."
+        "Core C++20 domain-less voxel fluid solver; simulates unbounded fire, smoke, heat, and sparks in real time."
     ),
     "SMOKE_FIRE_SIM_GROUP": (
         "All-in-one setup combining the Pyro Solver with Native Blender volume polish, sparks, ash, and FX."
@@ -37,7 +37,7 @@ NODE_DESCRIPTIONS: Dict[str, str] = {
         "Drives buoyancy, gravity, wind, plume taper/swirl, and curve following; chain into Pyro Modules."
     ),
     "PyroDomainNode": (
-        "Sets voxel resolution, domain bounds, colliders, wall flags, and time scale; chain into Pyro Modules."
+        "Sets voxel size, dynamic sparse grid padding, colliders, floor plane, and time scale; chain into Pyro Modules."
     ),
     "PyroLookDevNode": (
         "Overrides flame palette, brightness, smoke tint, scattering, and fire light; chain into Pyro Modules."
@@ -75,7 +75,7 @@ VIEWPORT_MODE_DESCRIPTIONS: Dict[str, str] = {
 PANEL_DESCRIPTIONS: Dict[str, str] = {
     # PyroSmokeFireSolverNode & Smoke & Fire Simulation panels
     "Modules & Sources": "Connect modular Pyro chains and control fuel, smoke, velocity, and burst injection.",
-    "Domain & Colliders": "Grid resolution, domain box bounds, colliders, boundaries, and simulation timing.",
+    "Grid & Colliders": "Domain-less voxel size, sparse grid padding, colliders, world floor, and simulation timing.",
     "Combustion": "Ignition, burn speed, flame heat, expansion, cooling, and surface fire spread.",
     "Shaping & Algorithms": "Advection scheme, curl/vorticity breakup, shredding, drag, and grid smoothing.",
     "Forces & Curve": "Buoyancy, smoke weight, wind turbulence, plume silhouette, and curve path steering.",
@@ -93,9 +93,9 @@ PANEL_DESCRIPTIONS: Dict[str, str] = {
     "Buoyancy & Wind": "Vertical heat lift, cool soot sink, and gusting wind forces.",
     "Plume Shaping": "Overall flame height, tip taper, width spread, and spiral twist.",
     "Curve Path Guide": "Pull, travel, and swirl fire or smoke smoothly along a Curve object.",
-    "Voxel Grid & Bounds": "Grid voxel detail, 2x upres, physical box size/offset, and sparse optimization.",
-    "Collision Objects": "Solid obstacle meshes/collections and floor blocking behavior.",
-    "Pressure & Flow Maps": "Pressure accuracy, dual-rest UV flow tracking, speed, and wireframe box display.",
+    "Domain-Less Sparse Grid": "Physical voxel size, automatic sparse grid padding, max extent, and 2x upres.",
+    "Collision Objects": "Solid obstacle meshes/collections and optional world-space floor collider.",
+    "Pressure & Flow Maps": "Multigrid pressure passes, dual-rest UV flow tracking, and time scale.",
     "Emission & Blackbody": "Fire brightness multiplier, Kelvin mix, heat shift, and detail frequency.",
     "Smoke & Scattering": "Smoke opacity multiplier, albedo tint, shadow absorption, and light anisotropy.",
     "Lights & Material": "Auto-tracked dynamic fire light and volume shader material override.",
@@ -121,21 +121,19 @@ INPUT_SOCKET_DESCRIPTIONS: Dict[str, str] = {
     "Smoke Density": "Smoke/soot emitted per step; higher values make clouds thicker and darker.",
     "Burst Frames": "Stop emitting after this many frames (0 = continuous emission forever).",
     "Pulse Interval": "Repeat emission bursts every N frames (0 = no repeating pulses).",
-    # Domain & Colliders
-    "Resolution": "Voxel grid subdivisions along X; higher values sharpen detail but take longer.",
+    # Grid & Colliders (Domain-Less)
+    "Voxel Size": "Physical voxel cell size in meters; smaller sharpens detail automatically without a domain box.",
+    "Grid Padding": "Extra empty voxels kept around active smoke and fire so plumes grow freely without clipping.",
+    "Max Grid Extent": "Maximum voxel span per axis for real-time speed; active grid still tracks emitters anywhere.",
     "Upres 2x": "Doubles display voxel grid detail via 2x wavelet refinement for crisp close-up fire.",
-    "Domain Size": "Physical XYZ box dimensions (meters) containing the fluid simulation.",
-    "Domain Offset": "XYZ center offset of the domain box relative to the host object origin.",
-    "Adaptive Domain": "Moves active sparse grid around moving emitters without clipping flames.",
     "Collider": "Solid obstacle object that deflects fire, smoke, and sparks cleanly.",
     "Collider Collection": "Collection of solid obstacle meshes that block and divert the flow.",
-    "Close Floor": "Treats bottom floor (-Z) as a solid collider so fire spreads outward on impact.",
-    "Boundary Flags": "Bitmask locking domain walls as closed colliders (0 = all open, 16 = floor, 63 = box).",
+    "Close Floor": "Enables an impermeable world-space floor collider at Floor Z so fire spreads outward on impact.",
+    "Floor Z": "World-space Z elevation (meters) of the solid floor plane when Close Floor is enabled.",
     "Sparse Active Tiles": "Skips empty voxels so simulation stays fast without changing physics.",
     "Dual-Rest Flow": "Advects dual texture coordinates through velocity for non-swimming shader noise.",
-    "Pressure Iterations": "Multigrid pressure passes per step; higher values enforce cleaner flow around walls.",
+    "Pressure Iterations": "Multigrid pressure passes per step; higher values enforce cleaner flow around obstacles.",
     "Time Scale": "Simulation speed multiplier (1.0 = normal, <1.0 slow-motion, >1.0 fast-forward).",
-    "Show Domain Bounds": "Shows faint wireframe bounds box in viewport (automatically hidden in final renders).",
     # Combustion
     "Combustion Mode": "Reaction solver: 0 Standard, 1 Arrhenius (oxygen-gated), 2 Fedkiw sharp flame front.",
     "Burn Rate": "Fraction of fuel ignited per step; lower keeps unburnt fuel rising longer before flashing.",
@@ -216,6 +214,7 @@ INPUT_SOCKET_DESCRIPTIONS: Dict[str, str] = {
     "Enable Shockwave": "Enables an expanding ground shockwave ring synced to playback frames.",
     "Shockwave Radius": "Maximum outer radius (meters) reached by each expanding shockwave cycle.",
     "Shockwave Speed": "Expansion speed multiplier controlling how fast the ring sweeps outward.",
+    "Shockwave Center": "Local XYZ ground center point from which the shockwave ring expands.",
     "Shockwave Material": "Translucent glowing shader assigned to the shockwave ring.",
     "Flame Core Mesh": "Extracts an additive translucent mesh shell around hot flame contours.",
     "Flame Mesh Threshold": "Minimum Flame Grid density converted into the glowing Flame Core Shell mesh.",
@@ -224,7 +223,6 @@ INPUT_SOCKET_DESCRIPTIONS: Dict[str, str] = {
     # Direct Native Sub-Group input socket names
     "Mesh": "Input mesh geometry voxelized into a Blender Density Grid.",
     "Enable Preview": "Turns the voxel emitter preview geometry on or off.",
-    "Voxel Size": "Voxel grid cell size in meters; smaller shows finer detail.",
     "Density": "Uniform density value written inside the voxelized mesh preview.",
     "Volume": "Input OpenVDB Volume geometry whose Density and Flame grids will be polished.",
     "Density Grid": "Named float Density Grid volume field passed in for smoothing and pruning.",
@@ -242,7 +240,7 @@ CONTEXT_INPUT_DESCRIPTIONS: Dict[Tuple[str, str], str] = {
     ("PyroCombustionNode", "Pyro Modules"): "Connect Pyro Source or another upstream module here to combine settings.",
     ("PyroShapingNode", "Pyro Modules"): "Connect upstream Pyro modules here to combine shaping on top of them.",
     ("PyroForcesNode", "Pyro Modules"): "Connect upstream Pyro modules here to layer forces onto the chain.",
-    ("PyroDomainNode", "Pyro Modules"): "Connect upstream Pyro modules here to add domain and collider overrides.",
+    ("PyroDomainNode", "Pyro Modules"): "Connect upstream Pyro modules here to add sparse grid and collider overrides.",
     ("PyroLookDevNode", "Pyro Modules"): "Connect upstream Pyro modules here before wiring into the Solver.",
     ("PyroLookDevNode", "Material"): "Base volume material modified or passed through to the Solver.",
     ("PyroSmokeFireSolverNode", "Pyro Modules"): "Connect chained Pyro modules here to override matching solver parameters.",

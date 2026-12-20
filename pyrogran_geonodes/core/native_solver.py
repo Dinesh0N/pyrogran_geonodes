@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import math
 import os
 import shutil
 import subprocess
@@ -179,6 +180,22 @@ def get_native_library() -> ctypes.CDLL:
     lib.sf_set_burnable_mask.restype = None
     lib.sf_shift_voxels.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int]
     lib.sf_shift_voxels.restype = None
+    lib.sf_reframe.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+    ]
+    lib.sf_reframe.restype = None
+    lib.sf_set_origin.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int]
+    lib.sf_set_origin.restype = None
+    lib.sf_get_origin.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int)]
+    lib.sf_get_origin.restype = None
+    lib.sf_set_world_floor.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
+    lib.sf_set_world_floor.restype = None
     lib.sf_get_flame_light_info.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_float)]
     lib.sf_get_flame_light_info.restype = None
     lib.sf_set_curve_guide.argtypes = [
@@ -265,7 +282,7 @@ def get_backend_info() -> str:
         return f"Unavailable ({exc})"
 
 
-def snap8(value: float, low: int = 16, high: int = 128) -> int:
+def snap8(value: float, low: int = 16, high: int = 256) -> int:
     """Snap voxel axis count up/nearest to a multiple of 8 within [low, high]."""
     rounded = int((round(value) + 4) // 8) * 8
     return max(low, min(high, rounded))
@@ -283,6 +300,173 @@ def compute_cubic_dims(resolution: int, domain_size: Tuple[float, float, float])
     return nx, ny, nz, dx
 
 
+def plan_domainless_grid(
+    voxel_size: float,
+    emit_world_min: Tuple[float, float, float],
+    emit_world_max: Tuple[float, float, float],
+    current_origin: Optional[Tuple[int, int, int]] = None,
+    current_dims: Optional[Tuple[int, int, int]] = None,
+    active_bbox: Optional[Tuple[int, int, int, int, int, int]] = None,
+    extra_world_bounds: Optional[Tuple[Tuple[float, float, float], Tuple[float, float, float]]] = None,
+    padding_voxels: int = 8,
+    max_extent: int = 128,
+    min_extent: int = 24,
+    floor_enabled: bool = False,
+    floor_world_z: float = 0.0,
+    allow_shrink: bool = True,
+    shrink_hysteresis: int = 16,
+    anchor_emitter: bool = True,
+) -> Tuple[Tuple[int, int, int], Tuple[int, int, int]]:
+    """Compute dynamic world-space (origin_voxels, dims) for completely domain-less simulation.
+
+    Grows immediately in 8-voxel tile increments whenever active fire/smoke or emitters approach
+    within ``padding_voxels`` of any side, shrinks smoothly with hysteresis once smoke dissipates,
+    and enforces ``max_extent`` as a real-time memory/FPS guardrail while tracking unbounded 3D
+    world coordinates.
+    """
+    dx = max(0.002, float(voxel_size))
+    pad = max(4, min(32, int(padding_voxels)))
+    max_ext = snap8(max_extent, 24, 256)
+    min_ext = snap8(min(min_extent, max_ext), 16, max_ext)
+    hyst = max(8, int(shrink_hysteresis))
+    floor_vz = int(round(float(floor_world_z) / dx)) if floor_enabled else None
+
+    e_lo = [int(math.floor(float(emit_world_min[c]) / dx)) - pad for c in range(3)]
+    e_hi = [int(math.ceil(float(emit_world_max[c]) / dx)) + pad for c in range(3)]
+    e_ctr = [int(round(0.5 * (float(emit_world_min[c]) + float(emit_world_max[c])) / dx)) for c in range(3)]
+
+    if extra_world_bounds is not None:
+        ex_mn, ex_mx = extra_world_bounds
+        for c in range(3):
+            e_lo[c] = min(e_lo[c], int(math.floor(float(ex_mn[c]) / dx)) - pad)
+            e_hi[c] = max(e_hi[c], int(math.ceil(float(ex_mx[c]) / dx)) + pad)
+
+    has_active = (
+        current_origin is not None
+        and current_dims is not None
+        and active_bbox is not None
+        and active_bbox[3] > active_bbox[0]
+        and active_bbox[4] > active_bbox[1]
+        and active_bbox[5] > active_bbox[2]
+    )
+
+    if has_active:
+        assert current_origin is not None and active_bbox is not None
+        a_lo = [int(current_origin[c]) + int(active_bbox[c]) - pad for c in range(3)]
+        a_hi = [int(current_origin[c]) + int(active_bbox[c + 3]) + pad for c in range(3)]
+        a_ctr = [
+            int(current_origin[c]) + int(round(0.5 * (active_bbox[c] + active_bbox[c + 3])))
+            for c in range(3)
+        ]
+        if anchor_emitter:
+            req_lo = [min(e_lo[c], a_lo[c]) for c in range(3)]
+            req_hi = [max(e_hi[c], a_hi[c]) for c in range(3)]
+            focus_ctr = e_ctr
+        else:
+            req_lo = a_lo
+            req_hi = a_hi
+            focus_ctr = a_ctr
+    else:
+        req_lo = list(e_lo)
+        req_hi = list(e_hi)
+        # Give comfortable initial upward headroom for buoyant rise on frame 1
+        req_hi[2] += pad
+        focus_ctr = e_ctr
+
+    if floor_vz is not None and req_hi[2] > floor_vz + 2:
+        req_lo[2] = max(req_lo[2], floor_vz)
+
+    out_origin = [0, 0, 0]
+    out_dims = [min_ext, min_ext, min_ext]
+
+    for c in range(3):
+        is_floor_axis = (c == 2 and floor_vz is not None and req_hi[2] > floor_vz + 2)
+        if current_origin is not None and current_dims is not None:
+            cur_lo = int(current_origin[c])
+            cur_hi = cur_lo + int(current_dims[c])
+
+            # Check for large teleport / non-overlapping jump -> recenter cleanly
+            if req_hi[c] <= cur_lo or req_lo[c] >= cur_hi:
+                new_lo = req_lo[c]
+                new_hi = req_hi[c]
+            else:
+                if req_lo[c] < cur_lo:
+                    grow = ((cur_lo - req_lo[c] + 7) // 8) * 8
+                    new_lo = cur_lo - grow
+                    if is_floor_axis and floor_vz is not None:
+                        new_lo = max(new_lo, floor_vz)
+                elif allow_shrink and (req_lo[c] - cur_lo) >= hyst:
+                    trim = ((req_lo[c] - cur_lo) // 8) * 8
+                    new_lo = cur_lo + trim
+                    if is_floor_axis and floor_vz is not None:
+                        new_lo = max(new_lo, floor_vz)
+                else:
+                    new_lo = cur_lo
+
+                if req_hi[c] > cur_hi:
+                    grow = ((req_hi[c] - cur_hi + 7) // 8) * 8
+                    new_hi = cur_hi + grow
+                elif allow_shrink and (cur_hi - req_hi[c]) >= hyst:
+                    trim = ((cur_hi - req_hi[c]) // 8) * 8
+                    new_hi = cur_hi - trim
+                else:
+                    new_hi = cur_hi
+        else:
+            new_lo = req_lo[c]
+            new_hi = req_hi[c]
+
+        if is_floor_axis and floor_vz is not None and new_lo < floor_vz:
+            new_lo = floor_vz
+
+        span = max(1, new_hi - new_lo)
+        if span <= max_ext:
+            dim = max(min_ext, ((span + 7) // 8) * 8)
+            dim = min(max_ext, dim)
+            extra = dim - (new_hi - new_lo)
+            if extra > 0:
+                if is_floor_axis and floor_vz is not None and new_lo == floor_vz:
+                    new_hi += extra
+                else:
+                    left = extra // 2
+                    new_lo -= left
+                    new_hi += extra - left
+                    if is_floor_axis and floor_vz is not None and new_lo < floor_vz:
+                        shift_up = floor_vz - new_lo
+                        new_lo = floor_vz
+                        new_hi += shift_up
+            elif extra < 0:
+                new_hi = new_lo + dim
+        else:
+            dim = max_ext
+            # Keep active focus (emitter when emitting, else plume center) well inside [new_lo, new_lo + dim)
+            if anchor_emitter:
+                # Favor keeping the emitter + downstream plume direction inside the window
+                if c == 2:
+                    # Buoyancy rises upward: anchor emitter near bottom quarter of max_ext window
+                    target_lo = min(e_lo[c], focus_ctr[c] - dim // 5)
+                else:
+                    target_lo = focus_ctr[c] - dim // 2
+                # Clamp so emitter itself is guaranteed covered when it fits
+                target_lo = min(target_lo, e_lo[c])
+                target_lo = max(target_lo, e_hi[c] - dim)
+            else:
+                target_lo = focus_ctr[c] - dim // 2
+            if is_floor_axis and floor_vz is not None:
+                target_lo = max(target_lo, floor_vz)
+            # Snap origin delta to 8-voxel tiles when sliding smoothly to minimize reframes
+            if current_origin is not None:
+                delta = target_lo - int(current_origin[c])
+                if abs(delta) < 4 and int(current_dims[c]) == dim:
+                    target_lo = int(current_origin[c])
+            new_lo = target_lo
+            new_hi = new_lo + dim
+
+        out_origin[c] = int(new_lo)
+        out_dims[c] = int(dim)
+
+    return (out_origin[0], out_origin[1], out_origin[2]), (out_dims[0], out_dims[1], out_dims[2])
+
+
 class VoxelSmokeFireEngine:
     """Per-node stateful C++ voxel solver with zero-copy interleaved float32 output."""
 
@@ -297,10 +481,7 @@ class VoxelSmokeFireEngine:
         self._light_buf = (ctypes.c_float * 4)()
         self._alloc_and_bind(int(nx), int(ny), int(nz))
 
-    def _alloc_and_bind(self, nx: int, ny: int, nz: int) -> None:
-        if self._handle:
-            self._lib.sf_destroy(self._handle)
-        self._handle = self._lib.sf_create(int(nx), int(ny), int(nz))
+    def _rebind_views(self) -> None:
         dims_arr = (ctypes.c_int * 3)()
         self._lib.sf_get_dims(self._handle, dims_arr)
         self.nx = int(dims_arr[0])
@@ -320,7 +501,13 @@ class VoxelSmokeFireEngine:
         ).reshape((512, 3))
         self._packed_particle_temps = self._wrap_view_1d(self._lib.sf_get_packed_particle_temps(self._handle), 512)
         self._divergence = self._wrap_view(self._lib.sf_get_divergence(self._handle))
-        self._packed_rest: Optional[np.ndarray] = None
+        self._packed_rest = None
+
+    def _alloc_and_bind(self, nx: int, ny: int, nz: int) -> None:
+        if self._handle:
+            self._lib.sf_destroy(self._handle)
+        self._handle = self._lib.sf_create(int(nx), int(ny), int(nz))
+        self._rebind_views()
         self.dom_offset_voxels = [0, 0, 0]
         self.last_bbox = (0, 0, 0, 0, 0, 0)
         self.last_frame = -1
@@ -335,9 +522,62 @@ class VoxelSmokeFireEngine:
     def reset(self) -> None:
         if self._handle:
             self._lib.sf_reset(self._handle)
+            self._lib.sf_set_origin(self._handle, 0, 0, 0)
         self.dom_offset_voxels = [0, 0, 0]
         self.last_bbox = (0, 0, 0, 0, 0, 0)
         self.last_frame = -1
+
+    def set_origin(self, ox: int, oy: int, oz: int) -> None:
+        self.dom_offset_voxels = [int(ox), int(oy), int(oz)]
+        if self._handle:
+            self._lib.sf_set_origin(self._handle, int(ox), int(oy), int(oz))
+
+    def set_world_floor(self, enabled: bool, floor_voxel_z: int) -> None:
+        if self._handle:
+            self._lib.sf_set_world_floor(self._handle, 1 if enabled else 0, int(floor_voxel_z))
+
+    def reframe(self, new_nx: int, new_ny: int, new_nz: int, shift_x: int, shift_y: int, shift_z: int) -> bool:
+        """Dynamically resize and shift the world-space voxel grid without losing fluid data."""
+        if not self._handle:
+            return False
+        snx = snap8(new_nx, 16, 256)
+        sny = snap8(new_ny, 16, 256)
+        snz = snap8(new_nz, 16, 256)
+        sx, sy, sz = int(shift_x), int(shift_y), int(shift_z)
+        if (snx, sny, snz) == (self.nx, self.ny, self.nz) and sx == 0 and sy == 0 and sz == 0:
+            return False
+        self._lib.sf_reframe(self._handle, snx, sny, snz, sx, sy, sz)
+        self._rebind_views()
+        self.dom_offset_voxels[0] += sx
+        self.dom_offset_voxels[1] += sy
+        self.dom_offset_voxels[2] += sz
+        x0, y0, z0, x1, y1, z1 = self.last_bbox
+        if x1 > x0 and y1 > y0 and z1 > z0:
+            nx0 = max(0, min(self.nx, x0 - sx))
+            ny0 = max(0, min(self.ny, y0 - sy))
+            nz0 = max(0, min(self.nz, z0 - sz))
+            nx1 = max(0, min(self.nx, x1 - sx))
+            ny1 = max(0, min(self.ny, y1 - sy))
+            nz1 = max(0, min(self.nz, z1 - sz))
+            if nx1 > nx0 and ny1 > ny0 and nz1 > nz0:
+                self.last_bbox = (nx0, ny0, nz0, nx1, ny1, nz1)
+            else:
+                self.last_bbox = (0, 0, 0, 0, 0, 0)
+        return True
+
+    def world_min(self, dx: float) -> Tuple[float, float, float]:
+        return (
+            float(self.dom_offset_voxels[0]) * float(dx),
+            float(self.dom_offset_voxels[1]) * float(dx),
+            float(self.dom_offset_voxels[2]) * float(dx),
+        )
+
+    def world_max(self, dx: float) -> Tuple[float, float, float]:
+        return (
+            float(self.dom_offset_voxels[0] + self.nx) * float(dx),
+            float(self.dom_offset_voxels[1] + self.ny) * float(dx),
+            float(self.dom_offset_voxels[2] + self.nz) * float(dx),
+        )
 
     def set_solid_velocity(self, vx: np.ndarray, vy: np.ndarray, vz: np.ndarray) -> None:
         if not self._handle or vx is None or vy is None or vz is None:
@@ -434,7 +674,7 @@ class VoxelSmokeFireEngine:
         )
 
     def resize_if_needed(self, nx: int, ny: int, nz: int) -> None:
-        snapped = (snap8(nx, 16, 128), snap8(ny, 16, 128), snap8(nz, 16, 128))
+        snapped = (snap8(nx, 16, 256), snap8(ny, 16, 256), snap8(nz, 16, 256))
         if snapped == (self.nx, self.ny, self.nz):
             return
         self._alloc_and_bind(*snapped)

@@ -52,7 +52,6 @@ _PRESET_BASE_SPECS_IGNORE = (
     "Guide Curve",
     "Material",
     "Pyro Modules",
-    "Show Domain Bounds",
     "Enable Cache",
     "Disk Cache",
 )
@@ -63,10 +62,9 @@ _SOLVER_INPUT_SPECS: Tuple[Tuple[str, str, Any, Optional[float], Optional[float]
     ("Emitter Collection", "NodeSocketCollection", None, None, None),
     ("Collider", "NodeSocketObject", None, None, None),
     ("Collider Collection", "NodeSocketCollection", None, None, None),
-    ("Resolution", "NodeSocketInt", 40, 16, 128),
-    ("Domain Size", "NodeSocketVector", (2.4, 2.4, 3.36), None, None),
-    ("Domain Offset", "NodeSocketVector", (0.0, 0.0, 1.68), None, None),
-    ("Adaptive Domain", "NodeSocketBool", False, None, None),
+    ("Voxel Size", "NodeSocketFloat", 0.06, 0.002, 0.5),
+    ("Grid Padding", "NodeSocketInt", 8, 4, 32),
+    ("Max Grid Extent", "NodeSocketInt", 128, 32, 256),
     ("Time Scale", "NodeSocketFloat", 1.0, 0.05, 4.0),
     ("Buoyancy", "NodeSocketFloat", 3.2, -5.0, 20.0),
     ("Smoke Gravity", "NodeSocketFloat", 0.10, -5.0, 10.0),
@@ -89,6 +87,7 @@ _SOLVER_INPUT_SPECS: Tuple[Tuple[str, str, Any, Optional[float], Optional[float]
     ("Viscosity", "NodeSocketFloat", 0.0, 0.0, 1.0),
     ("Burst Frames", "NodeSocketInt", 0, 0, 300),
     ("Close Floor", "NodeSocketBool", False, None, None),
+    ("Floor Z", "NodeSocketFloat", 0.0, -1000.0, 1000.0),
     ("Custom Mesh Shape", "NodeSocketBool", False, None, None),
     ("Guide Curve", "NodeSocketObject", None, None, None),
     ("Curve Flow Speed", "NodeSocketFloat", 4.5, 0.0, 20.0),
@@ -116,7 +115,6 @@ _SOLVER_INPUT_SPECS: Tuple[Tuple[str, str, Any, Optional[float], Optional[float]
     ("Wavelet Detail", "NodeSocketFloat", 0.8, 0.0, 4.0),
     ("Baroclinic Torque", "NodeSocketFloat", 1.0, 0.0, 4.0),
     ("Oxygen Rate", "NodeSocketFloat", 1.0, 0.1, 3.0),
-    ("Boundary Flags", "NodeSocketInt", 0, 0, 63),
     ("Sparse Active Tiles", "NodeSocketBool", True, None, None),
     ("Dual-Rest Flow", "NodeSocketBool", True, None, None),
     ("Upres 2x", "NodeSocketBool", False, None, None),
@@ -126,7 +124,6 @@ _SOLVER_INPUT_SPECS: Tuple[Tuple[str, str, Any, Optional[float], Optional[float]
     ("Auto Fire Light", "NodeSocketBool", False, None, None),
     ("Fire Light Strength", "NodeSocketFloat", 120.0, 0.0, 2000.0),
     ("Pressure Iterations", "NodeSocketInt", 2, 1, 8),
-    ("Show Domain Bounds", "NodeSocketBool", True, None, None),
     ("Enable Cache", "NodeSocketBool", True, None, None),
     ("Disk Cache", "NodeSocketBool", False, None, None),
     ("Material", "NodeSocketMaterial", None, None, None),
@@ -150,23 +147,21 @@ _SOLVER_PANEL_LAYOUT: Tuple[Tuple[str, bool, Tuple[str, ...]], ...] = (
         ),
     ),
     (
-        "Domain & Colliders",
+        "Grid & Colliders",
         True,
         (
-            "Resolution",
+            "Voxel Size",
+            "Grid Padding",
+            "Max Grid Extent",
             "Upres 2x",
-            "Domain Size",
-            "Domain Offset",
-            "Adaptive Domain",
             "Collider",
             "Collider Collection",
             "Close Floor",
-            "Boundary Flags",
+            "Floor Z",
             "Sparse Active Tiles",
             "Dual-Rest Flow",
             "Pressure Iterations",
             "Time Scale",
-            "Show Domain Bounds",
         ),
     ),
     (
@@ -245,9 +240,7 @@ _SOLVER_PANEL_LAYOUT: Tuple[Tuple[str, bool, Tuple[str, ...]], ...] = (
 
 EFFECT_PRESETS: Dict[str, Dict[str, Any]] = {
     "CAMPFIRE": {
-        "Resolution": 40,
-        "Domain Size": (2.4, 2.4, 3.36),
-        "Domain Offset": (0.0, 0.0, 1.68),
+        "Voxel Size": 0.06,
         "Time Scale": 1.0,
         "Buoyancy": 3.2,
         "Smoke Gravity": 0.10,
@@ -267,9 +260,7 @@ EFFECT_PRESETS: Dict[str, Dict[str, Any]] = {
         "color": "BLACKBODY",
     },
     "CANDLE": {
-        "Resolution": 32,
-        "Domain Size": (0.14, 0.14, 0.22),
-        "Domain Offset": (0.0, 0.0, 0.28),
+        "Voxel Size": 0.0045,
         "Time Scale": 1.0,
         "Buoyancy": 0.56,
         "Smoke Gravity": 0.0,
@@ -295,9 +286,7 @@ EFFECT_PRESETS: Dict[str, Dict[str, Any]] = {
         "color": "CANDLE",
     },
     "TORCH": {
-        "Resolution": 32,
-        "Domain Size": (2.4, 2.4, 3.36),
-        "Domain Offset": (0.25, 0.0, 1.85),
+        "Voxel Size": 0.075,
         "Time Scale": 1.0,
         "Buoyancy": 3.4,
         "Smoke Gravity": 0.08,
@@ -317,9 +306,7 @@ EFFECT_PRESETS: Dict[str, Dict[str, Any]] = {
         "color": "BLACKBODY",
     },
     "BLUE_GAS": {
-        "Resolution": 32,
-        "Domain Size": (1.6, 1.6, 2.24),
-        "Domain Offset": (0.0, 0.0, 1.20),
+        "Voxel Size": 0.05,
         "Time Scale": 1.0,
         "Buoyancy": 2.8,
         "Smoke Gravity": 0.0,
@@ -342,9 +329,7 @@ EFFECT_PRESETS: Dict[str, Dict[str, Any]] = {
         "color": "BLUE",
     },
     "JET": {
-        "Resolution": 64,
-        "Domain Size": (3.84, 1.44, 1.44),
-        "Domain Offset": (1.88, 0.0, 1.0),
+        "Voxel Size": 0.06,
         "Time Scale": 1.0,
         "Buoyancy": 0.12,
         "Smoke Gravity": 0.0,
@@ -364,9 +349,7 @@ EFFECT_PRESETS: Dict[str, Dict[str, Any]] = {
         "color": "JET",
     },
     "EXPLOSION": {
-        "Resolution": 36,
-        "Domain Size": (3.6, 3.6, 4.2),
-        "Domain Offset": (0.0, 0.0, 2.1),
+        "Voxel Size": 0.10,
         "Time Scale": 1.15,
         "Buoyancy": 3.6,
         "Smoke Gravity": 0.05,
@@ -393,9 +376,7 @@ EFFECT_PRESETS: Dict[str, Dict[str, Any]] = {
         "color": "BLACKBODY",
     },
     "NUCLEAR": {
-        "Resolution": 40,
-        "Domain Size": (5.2, 5.2, 5.8),
-        "Domain Offset": (0.0, 0.0, 2.9),
+        "Voxel Size": 0.13,
         "Time Scale": 1.0,
         "Buoyancy": 4.8,
         "Smoke Gravity": 0.06,
@@ -415,9 +396,7 @@ EFFECT_PRESETS: Dict[str, Dict[str, Any]] = {
         "color": "NUCLEAR",
     },
     "SMOKE_PLUME": {
-        "Resolution": 32,
-        "Domain Size": (2.8, 2.8, 4.0),
-        "Domain Offset": (0.3, 0.0, 2.0),
+        "Voxel Size": 0.085,
         "Time Scale": 1.0,
         "Buoyancy": 3.6,
         "Smoke Gravity": 0.06,
@@ -437,9 +416,7 @@ EFFECT_PRESETS: Dict[str, Dict[str, Any]] = {
         "color": "HEAVY_SMOKE",
     },
     "STEAM_JET": {
-        "Resolution": 32,
-        "Domain Size": (2.4, 2.4, 3.6),
-        "Domain Offset": (0.0, 0.0, 1.8),
+        "Voxel Size": 0.075,
         "Time Scale": 1.0,
         "Buoyancy": 2.6,
         "Smoke Gravity": 0.02,
@@ -459,9 +436,7 @@ EFFECT_PRESETS: Dict[str, Dict[str, Any]] = {
         "color": "STEAM_WHITE",
     },
     "DRY_ICE_FOG": {
-        "Resolution": 32,
-        "Domain Size": (3.4, 3.4, 2.4),
-        "Domain Offset": (0.0, 0.0, 1.2),
+        "Voxel Size": 0.10,
         "Time Scale": 1.0,
         "Buoyancy": 0.0,
         "Smoke Gravity": 0.92,
@@ -477,13 +452,12 @@ EFFECT_PRESETS: Dict[str, Dict[str, Any]] = {
         "Wind Force": (0.0, 0.0, 0.0),
         "Wind Noise Scale": 1.0,
         "Cooling Shrinkage": 0.0,
+        "Close Floor": True,
         "Pressure Iterations": 2,
         "color": "COOL_FOG",
     },
     "COLORED_SMOKE": {
-        "Resolution": 32,
-        "Domain Size": (3.2, 2.8, 3.8),
-        "Domain Offset": (0.55, 0.0, 1.9),
+        "Voxel Size": 0.10,
         "Time Scale": 1.0,
         "Buoyancy": 3.2,
         "Smoke Gravity": 0.06,
@@ -503,9 +477,7 @@ EFFECT_PRESETS: Dict[str, Dict[str, Any]] = {
         "color": "SIGNAL_CRIMSON",
     },
     "INFERNO": {
-        "Resolution": 40,
-        "Domain Size": (2.6, 2.6, 3.6),
-        "Domain Offset": (0.25, 0.0, 1.8),
+        "Voxel Size": 0.065,
         "Time Scale": 1.0,
         "Buoyancy": 2.4,
         "Smoke Gravity": 0.05,
@@ -526,9 +498,7 @@ EFFECT_PRESETS: Dict[str, Dict[str, Any]] = {
         "color": "INFERNO",
     },
     "BIG_FIRE": {
-        "Resolution": 44,
-        "Domain Size": (5.4, 5.4, 5.0),
-        "Domain Offset": (0.35, 0.0, 2.5),
+        "Voxel Size": 0.12,
         "Time Scale": 1.25,
         "Buoyancy": 3.8,
         "Smoke Gravity": 0.05,
@@ -553,9 +523,7 @@ EFFECT_PRESETS: Dict[str, Dict[str, Any]] = {
         "color": "BIG_FIRE",
     },
     "HOUDINI_FIREBALL": {
-        "Resolution": 40,
-        "Domain Size": (4.8, 4.8, 4.2),
-        "Domain Offset": (0.0, 0.0, 2.1),
+        "Voxel Size": 0.12,
         "Time Scale": 1.35,
         "Buoyancy": 2.45,
         "Smoke Gravity": 0.05,
@@ -582,9 +550,7 @@ EFFECT_PRESETS: Dict[str, Dict[str, Any]] = {
         "color": "FIREBALL",
     },
     "PYRO_COLUMN": {
-        "Resolution": 40,
-        "Domain Size": (2.6, 2.6, 4.4),
-        "Domain Offset": (0.0, 0.0, 2.2),
+        "Voxel Size": 0.065,
         "Time Scale": 1.05,
         "Buoyancy": 2.25,
         "Smoke Gravity": 0.02,
@@ -611,9 +577,7 @@ EFFECT_PRESETS: Dict[str, Dict[str, Any]] = {
         "color": "PYRO_COLUMN",
     },
     "GROUND_SHOCKWAVE": {
-        "Resolution": 40,
-        "Domain Size": (5.4, 5.4, 2.8),
-        "Domain Offset": (0.0, 0.0, 1.4),
+        "Voxel Size": 0.13,
         "Time Scale": 1.35,
         "Buoyancy": 1.35,
         "Smoke Gravity": 0.14,
@@ -640,9 +604,7 @@ EFFECT_PRESETS: Dict[str, Dict[str, Any]] = {
         "color": "SHOCKWAVE",
     },
     "NEON_SMOKE_BLAST": {
-        "Resolution": 40,
-        "Domain Size": (5.0, 5.0, 2.8),
-        "Domain Offset": (0.0, 0.0, 1.4),
+        "Voxel Size": 0.125,
         "Time Scale": 1.25,
         "Buoyancy": 0.75,
         "Smoke Gravity": 0.34,
@@ -669,9 +631,7 @@ EFFECT_PRESETS: Dict[str, Dict[str, Any]] = {
         "color": "NEON_PINK",
     },
     "IMPLOSION": {
-        "Resolution": 32,
-        "Domain Size": (3.8, 3.8, 3.8),
-        "Domain Offset": (0.0, 0.0, 1.9),
+        "Voxel Size": 0.12,
         "Time Scale": 1.25,
         "Buoyancy": 0.25,
         "Smoke Gravity": 0.0,
@@ -698,9 +658,7 @@ EFFECT_PRESETS: Dict[str, Dict[str, Any]] = {
         "color": "IMPLOSION",
     },
     "CURVE_PATH": {
-        "Resolution": 40,
-        "Domain Size": (5.2, 5.2, 4.4),
-        "Domain Offset": (0.0, 0.0, 1.8),
+        "Voxel Size": 0.10,
         "Time Scale": 1.15,
         "Buoyancy": 1.45,
         "Smoke Gravity": 0.04,
@@ -729,9 +687,7 @@ EFFECT_PRESETS: Dict[str, Dict[str, Any]] = {
         "color": "CURVE_FIRE",
     },
     "FIRE_TORNADO": {
-        "Resolution": 40,
-        "Domain Size": (3.2, 3.2, 5.0),
-        "Domain Offset": (0.0, 0.0, 2.5),
+        "Voxel Size": 0.08,
         "Time Scale": 1.2,
         "Buoyancy": 2.8,
         "Smoke Gravity": 0.03,
@@ -758,9 +714,7 @@ EFFECT_PRESETS: Dict[str, Dict[str, Any]] = {
         "color": "BLACKBODY",
     },
     "SURFACE_BURN": {
-        "Resolution": 44,
-        "Domain Size": (4.2, 3.0, 3.2),
-        "Domain Offset": (0.0, 0.0, 1.5),
+        "Voxel Size": 0.09,
         "Time Scale": 1.15,
         "Buoyancy": 3.4,
         "Smoke Gravity": 0.08,
@@ -789,9 +743,7 @@ EFFECT_PRESETS: Dict[str, Dict[str, Any]] = {
         "color": "SURFACE_BURN",
     },
     "FLAME_PULSE_JET": {
-        "Resolution": 40,
-        "Domain Size": (5.0, 2.6, 2.8),
-        "Domain Offset": (1.6, 0.0, 1.4),
+        "Voxel Size": 0.12,
         "Time Scale": 1.25,
         "Buoyancy": 0.8,
         "Smoke Gravity": 0.02,
@@ -820,10 +772,7 @@ EFFECT_PRESETS: Dict[str, Dict[str, Any]] = {
         "color": "DUAL_PLASMA",
     },
     "MOVING_BLAZE": {
-        "Resolution": 40,
-        "Domain Size": (3.2, 3.2, 3.6),
-        "Domain Offset": (0.0, 0.0, 1.6),
-        "Adaptive Domain": True,
+        "Voxel Size": 0.08,
         "Time Scale": 1.15,
         "Buoyancy": 3.0,
         "Smoke Gravity": 0.06,
@@ -908,7 +857,7 @@ _REQUIRED_INTERNAL_NODES = (
     "PG_UsageChain",
 )
 
-_USAGE_ALREADY_LINKED = {"Pyro Modules", "Dual-Rest Flow", "Domain Size", "Domain Offset", "Show Domain Bounds", "Material"}
+_USAGE_ALREADY_LINKED = {"Pyro Modules", "Dual-Rest Flow", "Material"}
 _TYPE_TO_STORE = {
     "NodeSocketFloat": "FLOAT",
     "NodeSocketInt": "INT",
@@ -1174,7 +1123,6 @@ def _ensure_internal_tree(node: "PyroSmokeFireSolverNode") -> bpy.types.NodeTree
         meta_min = _meta_sample(0, 620)
         meta_max = _meta_sample(1, 480)
         meta_dims = _meta_sample(2, 340)
-        meta_shift = _meta_sample(3, -240)
         meta_vp = _meta_sample(4, 160)
 
         sep_vp = sub.nodes.new("ShaderNodeSeparateXYZ")
@@ -1355,45 +1303,9 @@ def _ensure_internal_tree(node: "PyroSmokeFireSolverNode") -> bpy.types.NodeTree
         mod_del.inputs["Selection"].default_value = True
         sub.links.new(s_in.outputs["Pyro Modules"], mod_del.inputs["Geometry"])
 
-        # Viewport-only Domain Bounds wireframe inside internal solver graph
-        cube = sub.nodes.new("GeometryNodeMeshCube")
-        cube.location = (-220, -140)
-        sub.links.new(s_in.outputs["Domain Size"], cube.inputs["Size"])
-
-        m2c = sub.nodes.new("GeometryNodeMeshToCurve")
-        m2c.location = (-40, -140)
-        sub.links.new(cube.outputs["Mesh"], m2c.inputs["Mesh"])
-
-        adapt_shift = sub.nodes.new("ShaderNodeVectorMath")
-        adapt_shift.name = "PG_AdaptBoxShift"
-        adapt_shift.operation = "ADD"
-        adapt_shift.location = (-20, -240)
-        sub.links.new(s_in.outputs["Domain Offset"], adapt_shift.inputs[0])
-        sub.links.new(meta_shift.outputs["Value"], adapt_shift.inputs[1])
-
-        tr_b = sub.nodes.new("GeometryNodeTransform")
-        tr_b.location = (140, -140)
-        sub.links.new(m2c.outputs["Curve"], tr_b.inputs["Geometry"])
-        sub.links.new(adapt_shift.outputs["Vector"], tr_b.inputs["Translation"])
-
-        is_vp = sub.nodes.new("GeometryNodeIsViewport")
-        is_vp.location = (-40, -280)
-        show_and = sub.nodes.new("FunctionNodeBooleanMath")
-        show_and.operation = "AND"
-        show_and.location = (140, -280)
-        sub.links.new(is_vp.outputs["Is Viewport"], show_and.inputs[0])
-        sub.links.new(s_in.outputs["Show Domain Bounds"], show_and.inputs[1])
-
-        sw_bounds = sub.nodes.new("GeometryNodeSwitch")
-        sw_bounds.input_type = "GEOMETRY"
-        sw_bounds.location = (340, -140)
-        sub.links.new(show_and.outputs["Boolean"], sw_bounds.inputs["Switch"])
-        sub.links.new(tr_b.outputs["Geometry"], sw_bounds.inputs["True"])
-
         join_out = sub.nodes.new("GeometryNodeJoinGeometry")
         join_out.location = (800, 120)
         sub.links.new(sw_vp_vol.outputs["Output"], join_out.inputs["Geometry"])
-        sub.links.new(sw_bounds.outputs["Output"], join_out.inputs["Geometry"])
         sub.links.new(mod_del.outputs["Geometry"], join_out.inputs["Geometry"])
 
         # Wire all Python-consumed sockets via zero-cost StoreNamedAttribute (Selection=False)
@@ -2146,24 +2058,16 @@ def _recompute_masks_and_bounds(
 
 @dataclass
 class _StepBundle:
-    nx: int
-    ny: int
-    nz: int
     dx: float
-    dom_min_base: Tuple[float, float, float]
-    dom_min_eff: Tuple[float, float, float]
+    grid_padding: int
+    max_grid_extent: int
+    close_floor: bool
+    floor_z: float
     params: ns.SolverParams
-    col_mask: Optional[np.ndarray]
-    emit_mask: Optional[np.ndarray]
-    burn_mask: Optional[np.ndarray]
-    solid_vel_data: Optional[Tuple[np.ndarray, np.ndarray, np.ndarray, int]]
     curve_data: Optional[Tuple[np.ndarray, bool, int, Tuple[Tuple[float, float, float], Tuple[float, float, float]]]]
-    solid_hash: int
-    emit_hash: int
-    burn_hash: int
-    svel_hash: int
     curve_hash: int
-    adaptive_domain: bool
+    extra_world_bounds: Optional[Tuple[Tuple[float, float, float], Tuple[float, float, float]]]
+    c_radius: float
     surface_fuel: float
     auto_fire_light: bool
     fire_light_strength: float
@@ -2181,6 +2085,24 @@ class _StepBundle:
     frame_cur: int
     base_e_vel: Tuple[float, float, float]
     lookdev_overrides: Dict[str, Any]
+    mesh_sig: Tuple[Any, ...]
+
+
+def _is_emitter_active(frame_index: int, source_frames: int, pulse_interval: int) -> bool:
+    if source_frames <= 0:
+        return True
+    if pulse_interval > 0:
+        return ((max(1, int(frame_index)) - 1) % int(pulse_interval)) < int(source_frames)
+    return int(frame_index) <= int(source_frames)
+
+
+def _obj_topo_sig(objs: Tuple[bpy.types.Object, ...]) -> Tuple[Any, ...]:
+    out = []
+    for o in objs:
+        d = getattr(o, "data", None)
+        nv = len(d.vertices) if (d is not None and hasattr(d, "vertices")) else 0
+        out.append((o.as_pointer(), nv))
+    return tuple(out)
 
 
 def _build_solver_params(
@@ -2190,7 +2112,6 @@ def _build_solver_params(
     mod: Optional[bpy.types.Modifier],
     top_tree: Optional[bpy.types.NodeTree],
     wrapper_stack: Tuple[Tuple[bpy.types.Node, bpy.types.NodeTree], ...],
-    dom_shift_vox: Tuple[int, int, int] = (0, 0, 0),
     iface_map: Optional[Dict[str, str]] = None,
     link_maps: Optional[Dict[int, Dict[int, List[Any]]]] = None,
 ) -> _StepBundle:
@@ -2218,19 +2139,12 @@ def _build_solver_params(
         )
         return default if v is None else v
 
-    res = _int_val(get("Resolution", 40), 40)
-    dom_size = _vec3(get("Domain Size"), (2.4, 2.4, 3.36))
-    dom_off = _vec3(get("Domain Offset"), (0.0, 0.0, 1.68))
-    nx, ny, nz, dx = ns.compute_cubic_dims(res, dom_size)
-    gx, gy, gz = nx * dx, ny * dx, nz * dx
+    dx = max(0.002, min(0.5, _float_val(get("Voxel Size", 0.06), 0.06)))
+    grid_padding = max(4, min(32, _int_val(get("Grid Padding", 8), 8)))
+    max_grid_extent = max(32, min(256, _int_val(get("Max Grid Extent", 128), 128)))
+    close_floor = bool(get("Close Floor", False))
+    floor_z = max(-1000.0, min(1000.0, _float_val(get("Floor Z", 0.0), 0.0)))
     host_loc = tuple(float(v) for v in host_obj.matrix_world.translation)
-    dom_min_local = (dom_off[0] - 0.5 * gx, dom_off[1] - 0.5 * gy, dom_off[2] - 0.5 * gz)
-    dom_min_base = (host_loc[0] + dom_min_local[0], host_loc[1] + dom_min_local[1], host_loc[2] + dom_min_local[2])
-    dom_min = (
-        dom_min_base[0] + dom_shift_vox[0] * dx,
-        dom_min_base[1] + dom_shift_vox[1] * dx,
-        dom_min_base[2] + dom_shift_vox[2] * dx,
-    )
 
     emit_obj = get("Emitter", None)
     emit_col = get("Emitter Collection", None)
@@ -2246,6 +2160,12 @@ def _build_solver_params(
     col_objs = _collect_mesh_objects(col_obj, col_col)
 
     e_world = _merged_objects_world_bbox(emit_objs, dx) if emit_objs else _object_world_bbox(emit_fallback, dx)
+    if e_world is None:
+        r0 = max(0.25, dx * 4.0)
+        e_world = (
+            (host_loc[0] - r0, host_loc[1] - r0, host_loc[2] - r0),
+            (host_loc[0] + r0, host_loc[1] + r0, host_loc[2] + r0),
+        )
     c_world = _merged_objects_world_bbox(col_objs, dx) if col_objs else _object_world_bbox(col_obj, dx)
 
     preset_name = getattr(solver_node, "preset", "")
@@ -2275,7 +2195,6 @@ def _build_solver_params(
     fire_spread = max(0.0, min(5.0, _float_val(get("Fire Spread", 0.0), 0.0)))
     surf_fuel = max(0.2, min(12.0, _float_val(get("Surface Fuel", 3.2), 3.2)))
     mesh_vel_mult = max(0.0, min(3.0, _float_val(get("Mesh Velocity Mult", 1.0), 1.0)))
-    adaptive_domain = bool(get("Adaptive Domain", False))
     auto_fire_light = bool(get("Auto Fire Light", False))
     fire_light_strength = max(0.0, min(2000.0, _float_val(get("Fire Light Strength", 120.0), 120.0)))
 
@@ -2290,6 +2209,19 @@ def _build_solver_params(
     c_swirl = max(-10.0, min(10.0, _float_val(get("Curve Swirl", 1.8), 1.8)))
     c_travel = max(0.0, min(5.0, _float_val(get("Curve Travel Speed", 0.0), 0.0)))
     emit_along = bool(get("Emit Along Curve", False))
+
+    curve_data = _sample_curve_guide(curve_obj, c_radius) if curve_obj is not None else None
+    curve_hash = curve_data[2] if curve_data is not None else 0
+    extra_world_bounds: Optional[Tuple[Tuple[float, float, float], Tuple[float, float, float]]] = None
+    if curve_data is not None:
+        cmn, cmx = curve_data[3]
+        pad_c = max(c_radius, dx * 3.0)
+        extra_world_bounds = (
+            (cmn[0] - pad_c, cmn[1] - pad_c, cmn[2] - pad_c),
+            (cmx[0] + pad_c, cmx[1] + pad_c, cmx[2] + pad_c),
+        )
+    has_curve = 1 if curve_data is not None else 0
+    auto_c_start = 1 if (has_curve and host_is_curve and not emit_along and c_travel <= 1e-4 and emit_fallback == host_obj) else 0
 
     fps = float(scene.render.fps) / max(1e-3, float(scene.render.fps_base))
     time_scale = max(0.05, _float_val(get("Time Scale", 1.0), 1.0))
@@ -2331,33 +2263,7 @@ def _build_solver_params(
         "emit_center": emit_center,
     }
 
-    bound_res = _recompute_masks_and_bounds(
-        emit_objs=emit_objs,
-        col_objs=col_objs,
-        emit_fallback_obj=emit_fallback,
-        col_fallback_obj=col_obj,
-        e_world=e_world,
-        c_world=c_world,
-        curve_obj=curve_obj,
-        c_radius=c_radius,
-        nx=nx,
-        ny=ny,
-        nz=nz,
-        dx=dx,
-        dom_min=dom_min,
-        custom_shape=custom_shape,
-        fire_spread=fire_spread,
-        mesh_vel_mult=mesh_vel_mult,
-        uid=uid,
-        frame_cur=frame_cur,
-        dt=dt,
-    )
-    curve_data = bound_res["curve_data"]
-    has_curve = 1 if curve_data is not None else 0
-    auto_c_start = 1 if (has_curve and host_is_curve and not emit_along and c_travel <= 1e-4 and emit_fallback == host_obj) else 0
-    has_custom_emit = 1 if bound_res["emit_mask"] is not None else 0
-    has_svel = 1 if bound_res["solid_vel_data"] is not None else 0
-
+    wind_v = _vec3(get("Wind Force"), (0.0, 0.0, 0.0))
     params = ns.SolverParams(
         dt=dt,
         dx=dx,
@@ -2376,20 +2282,20 @@ def _build_solver_params(
         emit_vz=e_vel[2],
         pressure_iters=max(1, min(8, _int_val(get("Pressure Iterations", 2), 2))),
         frame_index=frame_cur,
-        emit_min=bound_res["e_min"],
-        emit_max=bound_res["e_max"],
+        emit_min=(0.35, 0.35, 0.35),
+        emit_max=(0.65, 0.65, 0.65),
         emit_shape=emit_shape_val,
-        col_min=bound_res["c_min"],
-        col_max=bound_res["c_max"],
-        has_collider=bound_res["has_col"],
+        col_min=(0.0, 0.0, 0.0),
+        col_max=(0.0, 0.0, 0.0),
+        has_collider=0,
         col_shape=_detect_collider_shape(col_obj or (col_objs[0] if col_objs else None)),
         col_vx=col_vel[0],
         col_vy=col_vel[1],
         col_vz=col_vel[2],
         cooling_shrinkage=max(0.0, min(1.0, _float_val(get("Cooling Shrinkage", 0.45), 0.45))),
-        wind_vx=float(_vec3(get("Wind Force"), (0.0, 0.0, 0.0))[0]),
-        wind_vy=float(_vec3(get("Wind Force"), (0.0, 0.0, 0.0))[1]),
-        wind_vz=float(_vec3(get("Wind Force"), (0.0, 0.0, 0.0))[2]),
+        wind_vx=float(wind_v[0]),
+        wind_vy=float(wind_v[1]),
+        wind_vz=float(wind_v[2]),
         wind_noise_scale=max(0.15, min(8.0, _float_val(get("Wind Noise Scale", 2.0), 2.0))),
         disturbance=max(0.0, min(10.0, _float_val(get("Disturbance", 0.0), 0.0))),
         advection_reflection=max(0.0, min(1.0, _float_val(get("Advection Reflection", 0.0), 0.0))),
@@ -2397,8 +2303,8 @@ def _build_solver_params(
         flame_expansion=max(-3.5, min(10.0, _float_val(get("Flame Expansion", 0.35), 0.35))),
         viscosity=max(0.0, min(1.0, _float_val(get("Viscosity", 0.0), 0.0))),
         source_frames=max(0, min(300, _int_val(get("Burst Frames", 0), 0))),
-        close_floor=1 if bool(get("Close Floor", False)) else 0,
-        has_custom_emitter=has_custom_emit,
+        close_floor=0,
+        has_custom_emitter=0,
         has_curve_guide=has_curve,
         curve_flow_speed=c_flow,
         curve_suction=c_suct,
@@ -2419,14 +2325,14 @@ def _build_solver_params(
         fire_spread=fire_spread,
         ignition_temp=max(350.0, min(1800.0, _float_val(get("Ignition Temp", 580.0), 580.0))),
         pulse_interval=max(0, min(300, _int_val(get("Pulse Interval", 0), 0))),
-        has_solid_velocity=has_svel,
+        has_solid_velocity=0,
         mesh_vel_mult=mesh_vel_mult,
         advection_mode=max(0, min(3, _int_val(get("Advection Mode", 1), 1))),
         combustion_mode=max(0, min(2, _int_val(get("Combustion Mode", 0), 0))),
         wavelet_detail=max(0.0, min(4.0, _float_val(get("Wavelet Detail", 0.8), 0.8))),
         baroclinic_strength=max(0.0, min(4.0, _float_val(get("Baroclinic Torque", 1.0), 1.0))),
         oxygen_rate=max(0.1, min(3.0, _float_val(get("Oxygen Rate", 1.0), 1.0))),
-        boundary_flags=max(0, min(63, _int_val(get("Boundary Flags", 0), 0))),
+        boundary_flags=0,
         sparse_tiles=1 if bool(get("Sparse Active Tiles", True)) else 0,
         enable_dual_rest=1 if bool(get("Dual-Rest Flow", True)) else 0,
         upres_factor=2 if bool(get("Upres 2x", False)) else 1,
@@ -2434,25 +2340,22 @@ def _build_solver_params(
         premixed_blue=max(0.0, min(2.0, _float_val(get("Premixed Blue Base", 0.35), 0.35))),
         puffing_strength=max(0.0, min(2.0, _float_val(get("Fire Puffing", 0.35), 0.35))),
     )
+    mesh_sig = (
+        int(custom_shape),
+        _obj_topo_sig(emit_objs),
+        _obj_topo_sig(col_objs),
+    )
     return _StepBundle(
-        nx=nx,
-        ny=ny,
-        nz=nz,
         dx=dx,
-        dom_min_base=dom_min_base,
-        dom_min_eff=dom_min,
+        grid_padding=grid_padding,
+        max_grid_extent=max_grid_extent,
+        close_floor=close_floor,
+        floor_z=floor_z,
         params=params,
-        col_mask=bound_res["col_mask"],
-        emit_mask=bound_res["emit_mask"],
-        burn_mask=bound_res["burn_mask"],
-        solid_vel_data=bound_res["solid_vel_data"],
         curve_data=curve_data,
-        solid_hash=bound_res["solid_hash"],
-        emit_hash=bound_res["emit_hash"],
-        burn_hash=bound_res["burn_hash"],
-        svel_hash=bound_res["svel_hash"],
-        curve_hash=bound_res["curve_hash"],
-        adaptive_domain=adaptive_domain,
+        curve_hash=curve_hash,
+        extra_world_bounds=extra_world_bounds,
+        c_radius=c_radius,
         surface_fuel=surf_fuel,
         auto_fire_light=auto_fire_light,
         fire_light_strength=fire_light_strength,
@@ -2470,28 +2373,40 @@ def _build_solver_params(
         frame_cur=frame_cur,
         base_e_vel=base_e_vel,  # type: ignore[arg-type]
         lookdev_overrides=lookdev_overrides,
+        mesh_sig=mesh_sig,
+    )
+
+
+def _round_world_bbox(
+    bb: Optional[Tuple[Tuple[float, float, float], Tuple[float, float, float]]],
+) -> Optional[Tuple[Tuple[float, float, float], Tuple[float, float, float]]]:
+    if bb is None:
+        return None
+    return (
+        (round(bb[0][0], 4), round(bb[0][1], 4), round(bb[0][2], 4)),
+        (round(bb[1][0], 4), round(bb[1][1], 4), round(bb[1][2], 4)),
     )
 
 
 def _cache_signature(
     solver_node: "PyroSmokeFireSolverNode",
-    nx: int,
-    ny: int,
-    nz: int,
-    params: ns.SolverParams,
-    solid_hash: int = 0,
-    emit_hash: int = 0,
-    curve_hash: int = 0,
-    base_e_vel: Optional[Tuple[float, float, float]] = None,
+    sd: _StepBundle,
 ) -> Tuple[Any, ...]:
-    ev_sig = base_e_vel if base_e_vel is not None else (params.emit_vx, params.emit_vy, params.emit_vz)
+    params = sd.params
+    ev_sig = sd.base_e_vel
     return (
+        "DOMAINLESS_V1",
         getattr(solver_node, "preset", "CUSTOM"),
         getattr(solver_node, "shape_mode", "AUTO"),
-        nx,
-        ny,
-        nz,
-        round(params.dx, 5),
+        round(sd.dx, 5),
+        int(sd.grid_padding),
+        int(sd.max_grid_extent),
+        int(sd.close_floor),
+        round(sd.floor_z, 4),
+        _round_world_bbox(sd.e_world),
+        _round_world_bbox(sd.c_world),
+        sd.mesh_sig,
+        round(sd.surface_fuel, 3),
         round(params.dt, 5),
         round(params.buoyancy, 4),
         round(params.smoke_gravity, 4),
@@ -2508,12 +2423,7 @@ def _cache_signature(
         round(ev_sig[2], 4),
         int(params.pressure_iters),
         int(params.emit_shape),
-        tuple(round(v, 4) for v in params.emit_min),
-        tuple(round(v, 4) for v in params.emit_max),
-        int(params.has_collider),
         int(params.col_shape),
-        tuple(round(v, 4) for v in params.col_min),
-        tuple(round(v, 4) for v in params.col_max),
         round(params.cooling_shrinkage, 4),
         round(params.wind_vx, 4),
         round(params.wind_vy, 4),
@@ -2525,8 +2435,6 @@ def _cache_signature(
         round(params.flame_expansion, 4),
         round(params.viscosity, 4),
         int(params.source_frames),
-        int(params.close_floor),
-        int(params.has_custom_emitter),
         int(params.has_curve_guide),
         round(params.curve_flow_speed, 4),
         round(params.curve_suction, 4),
@@ -2547,23 +2455,109 @@ def _cache_signature(
         round(params.fire_spread, 4),
         round(params.ignition_temp, 2),
         int(params.pulse_interval),
-        int(params.has_solid_velocity),
         round(params.mesh_vel_mult, 4),
         int(params.advection_mode),
         int(params.combustion_mode),
         round(params.wavelet_detail, 4),
         round(params.baroclinic_strength, 4),
         round(params.oxygen_rate, 4),
-        int(params.boundary_flags),
         int(params.sparse_tiles),
         int(params.enable_dual_rest),
         round(params.radiative_heat, 4),
         round(params.premixed_blue, 4),
         round(params.puffing_strength, 4),
-        int(solid_hash),
-        int(emit_hash),
-        int(curve_hash),
+        int(sd.curve_hash),
     )
+
+
+def _apply_grid_bounds_and_upload_masks(
+    eng: ns.VoxelSmokeFireEngine,
+    sd: _StepBundle,
+    uid: str,
+    frame_cur: int,
+    start_f: int,
+    did_reset: bool = False,
+    grid_changed: bool = False,
+) -> Tuple[float, float, float]:
+    """Re-express world emitter/collider/curve bounds in the current dynamic grid and upload masks."""
+    nx, ny, nz = eng.nx, eng.ny, eng.nz
+    dx = sd.dx
+    eff_dom_min_world = eng.world_min(dx)
+    floor_vz = int(round(sd.floor_z / max(1e-5, dx)))
+    eng.set_world_floor(sd.close_floor, floor_vz)
+
+    bound_res = _recompute_masks_and_bounds(
+        emit_objs=sd.emit_objs,
+        col_objs=sd.col_objs,
+        emit_fallback_obj=sd.emit_fallback_obj,
+        col_fallback_obj=sd.col_fallback_obj,
+        e_world=sd.e_world,
+        c_world=sd.c_world,
+        curve_obj=sd.curve_obj,
+        c_radius=sd.c_radius,
+        nx=nx,
+        ny=ny,
+        nz=nz,
+        dx=dx,
+        dom_min=eff_dom_min_world,
+        custom_shape=sd.custom_shape,
+        fire_spread=sd.fire_spread,
+        mesh_vel_mult=sd.mesh_vel_mult,
+        uid=uid,
+        frame_cur=frame_cur,
+        dt=sd.dt,
+    )
+    for k in range(3):
+        sd.params.emit_min[k] = float(bound_res["e_min"][k])
+        sd.params.emit_max[k] = float(bound_res["e_max"][k])
+        sd.params.col_min[k] = float(bound_res["c_min"][k])
+        sd.params.col_max[k] = float(bound_res["c_max"][k])
+    sd.params.has_collider = int(bound_res["has_col"])
+    sd.params.has_custom_emitter = 1 if bound_res["emit_mask"] is not None else 0
+    sd.params.has_solid_velocity = 1 if bound_res["solid_vel_data"] is not None else 0
+
+    dom_sig_c = (
+        sd.curve_hash,
+        round(eff_dom_min_world[0], 4),
+        round(eff_dom_min_world[1], 4),
+        round(eff_dom_min_world[2], 4),
+        nx,
+        ny,
+        nz,
+        round(dx, 5),
+    )
+    c_combined_hash = hash(dom_sig_c) if sd.curve_data is not None else 0
+    prev_hashes = _MASK_LAST_HASH.get(uid, (0, 0, 0, 0, 0))
+    if len(prev_hashes) < 5:
+        prev_hashes = (0, 0, 0, 0, 0)
+
+    col_mask = bound_res["col_mask"]
+    emit_mask = bound_res["emit_mask"]
+    burn_mask = bound_res["burn_mask"]
+    solid_vel_data = bound_res["solid_vel_data"]
+    solid_hash = int(bound_res["solid_hash"])
+    emit_hash = int(bound_res["emit_hash"])
+    burn_hash = int(bound_res["burn_hash"])
+    svel_hash = int(bound_res["svel_hash"])
+
+    if col_mask is not None and (grid_changed or did_reset or solid_hash != prev_hashes[0]):
+        eng.set_solid_mask(col_mask)
+    if emit_mask is not None and (grid_changed or did_reset or emit_hash != prev_hashes[1]):
+        eng.set_emitter_mask(emit_mask)
+    if sd.curve_data is not None and (grid_changed or did_reset or c_combined_hash != prev_hashes[2]):
+        eng.set_curve_guide(sd.curve_data[0], eff_dom_min_world, dx, sd.params.curve_radius, cyclic=sd.curve_data[1])
+    elif sd.curve_data is None and (did_reset or prev_hashes[2] != 0):
+        eng.set_curve_guide(None, eff_dom_min_world, dx, sd.params.curve_radius, cyclic=False)
+    burn_combo_hash = hash((burn_hash, round(sd.surface_fuel, 3))) if burn_mask is not None else 0
+    if did_reset or frame_cur <= start_f or (not grid_changed and burn_combo_hash != prev_hashes[3]):
+        eng.set_burnable_mask(burn_mask, sd.surface_fuel)
+    if solid_vel_data is not None and (grid_changed or did_reset or svel_hash != prev_hashes[4]):
+        eng.set_solid_velocity(solid_vel_data[0], solid_vel_data[1], solid_vel_data[2])
+
+    cur_hashes = (solid_hash, emit_hash, c_combined_hash, burn_combo_hash, svel_hash)
+    if cur_hashes != prev_hashes or grid_changed or did_reset:
+        _MASK_LAST_HASH[uid] = cur_hashes
+    return eff_dom_min_world
 
 
 def _remove_auto_fire_light(uid: str) -> None:
@@ -2610,45 +2604,6 @@ def _sync_auto_fire_light(
     ld.shadow_soft_size = max(0.16, min(1.0, dx * 4.5))
     if hasattr(ld, "use_shadow"):
         ld.use_shadow = not gv.is_gpu_viewport_active()
-
-
-def _compute_adaptive_delta(
-    eng: ns.VoxelSmokeFireEngine,
-    sd: _StepBundle,
-) -> Tuple[int, int, int]:
-    """Compute whole-voxel scrolling delta keeping moving emitters & active plumes centered inside bounds."""
-    nx, ny, nz, dx = sd.nx, sd.ny, sd.nz, sd.dx
-    ox, oy, oz = eng.dom_offset_voxels
-    eff_min = (sd.dom_min_base[0] + ox * dx, sd.dom_min_base[1] + oy * dx, sd.dom_min_base[2] + oz * dx)
-    x0, y0, z0, x1, y1, z1 = eng.last_bbox
-    has_bb = x1 > x0 and y1 > y0 and z1 > z0
-
-    shifts = [0, 0, 0]
-    dims = (nx, ny, nz)
-    e_world = sd.e_world
-    b_lo = (x0, y0, z0)
-    b_hi = (x1, y1, z1)
-
-    for axis in range(3):
-        n_ax = dims[axis]
-        s_val = 0
-        if e_world is not None:
-            em_mid_w = 0.5 * (e_world[0][axis] + e_world[1][axis])
-            em_vox = (em_mid_w - eff_min[axis]) / max(1e-4, dx)
-            margin_e = max(5, min(n_ax // 3, 10))
-            if em_vox < margin_e:
-                s_val = int(round(em_vox - n_ax * 0.5))
-            elif em_vox > n_ax - margin_e:
-                s_val = int(round(em_vox - n_ax * 0.5))
-        if s_val == 0 and has_bb:
-            slack_lo = b_lo[axis]
-            slack_hi = n_ax - b_hi[axis]
-            if slack_hi <= 3 and slack_lo >= 7:
-                s_val = min(3, slack_lo - 4)
-            elif slack_lo <= 3 and slack_hi >= 7:
-                s_val = -min(3, slack_hi - 4)
-        shifts[axis] = s_val
-    return (shifts[0], shifts[1], shifts[2])
 
 
 def _get_rgba_scratch(uid: str, eff_verts: int) -> np.ndarray:
@@ -2719,6 +2674,8 @@ def _step_gpu_direct_path(
         if cached_sub_f32 is not None:
             nat_n3 = bx * by * bz * 3
             if eff_upres:
+                if (eng.nx, eng.ny, eng.nz) != (nx, ny, nz):
+                    eng.resize_if_needed(nx, ny, nz)
                 dft_pool = _DFT_POOL_SCRATCH.get(uid)
                 if dft_pool is None or dft_pool.size < eff_verts * 3:
                     dft_pool = np.zeros((max(8192, eff_verts * 3),), dtype=np.float32)
@@ -2842,18 +2799,17 @@ def _step_gpu_direct_path(
 
     # Disable GN OpenVDB geometry ONCE via vertex 4 of Meta mesh; skip per-frame mesh tags during GPU playback!
     was_gn_active = _LAST_GN_ACTIVE.get(uid)
-    ox_s, oy_s, oz_s = eng.dom_offset_voxels
-    host_loc = tuple(float(v) for v in host_obj.matrix_world.translation)
-    dom_min = (eff_dom_min_world[0] - host_loc[0], eff_dom_min_world[1] - host_loc[1], eff_dom_min_world[2] - host_loc[2])
-    bmin_l = (dom_min[0] + x0 * dx, dom_min[1] + y0 * dx, dom_min[2] + z0 * dx) if non_empty else dom_min
-    bmax_l = (dom_min[0] + x1 * dx, dom_min[1] + y1 * dx, dom_min[2] + z1 * dx) if non_empty else (
-        dom_min[0] + dx,
-        dom_min[1] + dx,
-        dom_min[2] + dx,
-    )
-    meta_state = (bmin_l, bmax_l, bx if non_empty else 1, by if non_empty else 1, bz if non_empty else 1, ox_s * dx, oy_s * dx, oz_s * dx)
-    need_meta_sync = (was_gn_active is not False) or (sd_base.adaptive_domain and _LAST_CGT.get(uid) != meta_state)
-    if need_meta_sync:
+    if was_gn_active is not False:
+        ox_s, oy_s, oz_s = eng.dom_offset_voxels
+        host_loc = tuple(float(v) for v in host_obj.matrix_world.translation)
+        dom_min = (eff_dom_min_world[0] - host_loc[0], eff_dom_min_world[1] - host_loc[1], eff_dom_min_world[2] - host_loc[2])
+        bmin_l = (dom_min[0] + x0 * dx, dom_min[1] + y0 * dx, dom_min[2] + z0 * dx) if non_empty else dom_min
+        bmax_l = (dom_min[0] + x1 * dx, dom_min[1] + y1 * dx, dom_min[2] + z1 * dx) if non_empty else (
+            dom_min[0] + dx,
+            dom_min[1] + dx,
+            dom_min[2] + dx,
+        )
+        meta_state = (bmin_l, bmax_l, bx if non_empty else 1, by if non_empty else 1, bz if non_empty else 1, ox_s * dx, oy_s * dx, oz_s * dx)
         meta_obj, meta_mesh, meta_arr = _get_or_create_meta_buffer(uid)
         meta_info = sub.nodes.get("PG_MetaObjInfo")
         if meta_info is not None and meta_info.inputs["Object"].default_value != meta_obj:
@@ -2867,8 +2823,7 @@ def _step_gpu_direct_path(
         meta_mesh.attributes["position"].data.foreach_set("vector", meta_arr)
         meta_mesh.update_tag()
         meta_obj.update_tag()
-        if was_gn_active is not False:
-            host_obj.update_tag()
+        host_obj.update_tag()
         _LAST_GN_ACTIVE[uid] = False
     return False
 
@@ -2881,7 +2836,7 @@ def step_solver_node(
     top_tree: Optional[bpy.types.NodeTree] = None,
     wrapper_stack: Tuple[Tuple[bpy.types.Node, bpy.types.NodeTree], ...] = (),
 ) -> bool:
-    """Advance or restore cached solver engine to scene.frame_current and update GPU viewport or GN buffers."""
+    """Advance or restore cached domain-less solver engine to scene.frame_current and update GPU viewport or GN buffers."""
     sub = _ensure_internal_tree(solver_node)
     if solver_node.node_tree != sub:
         solver_node.node_tree = sub
@@ -2907,37 +2862,19 @@ def step_solver_node(
         mod,
         top_tree,
         wrapper_stack,
-        dom_shift_vox=(0, 0, 0),
         iface_map=iface_map,
         link_maps=link_maps,
     )
-    nx, ny, nz, dx = sd_base.nx, sd_base.ny, sd_base.nz, sd_base.dx
+    dx = sd_base.dx
     upres_2x = sd_base.params.upres_factor == 2
-    eng = _get_engine(uid, nx, ny, nz)
 
     frame = int(scene.frame_current)
     start_f = int(scene.frame_start)
-    sig_extra = (
-        int(sd_base.adaptive_domain),
-        round(sd_base.surface_fuel, 3),
-        int(sd_base.burn_hash),
-        int(sd_base.svel_hash),
-    )
-    sig = _cache_signature(
-        solver_node,
-        nx,
-        ny,
-        nz,
-        sd_base.params,
-        solid_hash=sd_base.solid_hash,
-        emit_hash=sd_base.emit_hash,
-        curve_hash=sd_base.curve_hash,
-        base_e_vel=sd_base.base_e_vel,
-    ) + sig_extra
+    sig = _cache_signature(solver_node, sd_base)
 
     cached_hit = None
     if enable_cache and not _BYPASS_CACHE_READ:
-        cached_hit = sc.GLOBAL_SIM_CACHE.restore_compact(uid, frame, sig, nx, ny, nz, allow_disk=disk_cache)
+        cached_hit = sc.GLOBAL_SIM_CACHE.restore_domainless(uid, frame, sig, allow_disk=disk_cache)
 
     parts_norm: np.ndarray
     pvels_norm: np.ndarray
@@ -2948,84 +2885,74 @@ def step_solver_node(
 
     if cached_hit is not None:
         steps = 0
-        eng.last_bbox, cached_sub_f32, parts_norm, pvels_norm, ptemps_norm, restored_shift, light_info = cached_hit
-        eng.dom_offset_voxels = list(restored_shift)
-        eff_dom_min_world = (
-            sd_base.dom_min_base[0] + restored_shift[0] * dx,
-            sd_base.dom_min_base[1] + restored_shift[1] * dx,
-            sd_base.dom_min_base[2] + restored_shift[2] * dx,
-        )
+        (nx, ny, nz), bbox_hit, cached_sub_f32, parts_norm, pvels_norm, ptemps_norm, restored_origin, light_info = cached_hit
+        eng = _get_engine(uid, nx, ny, nz)
+        eng.last_bbox = bbox_hit
+        eng.set_origin(*restored_origin)
+        eff_dom_min_world = eng.world_min(dx)
     else:
+        eng = _ENGINES.get(uid)
         steps = 0
-        if frame <= start_f:
-            eng.reset()
+        did_reset = False
+        if eng is None or frame <= start_f:
+            did_reset = True
             steps = 1
         elif eng.last_frame < start_f or frame < eng.last_frame or eng.last_frame < frame - 1:
-            eng.reset()
+            did_reset = True
             steps = min(24, max(1, frame - start_f + 1))
         elif frame > eng.last_frame:
             steps = min(16, frame - eng.last_frame)
 
-        cur_shift = tuple(eng.dom_offset_voxels)
-        if sd_base.adaptive_domain and frame > start_f and steps > 0:
-            dsx, dsy, dsz = _compute_adaptive_delta(eng, sd_base)
-            if dsx != 0 or dsy != 0 or dsz != 0:
-                eng.shift_voxels(dsx, dsy, dsz)
-                cur_shift = tuple(eng.dom_offset_voxels)
-
-        sd = (
-            sd_base
-            if cur_shift == (0, 0, 0)
-            else _build_solver_params(
-                solver_node,
-                host_obj,
-                scene,
-                mod,
-                top_tree,
-                wrapper_stack,
-                dom_shift_vox=cur_shift,
-                iface_map=iface_map,
-                link_maps=link_maps,
-            )
-        )
-        eff_dom_min_world = sd.dom_min_eff
-
-        dom_sig_c = (
-            sd.curve_hash,
-            round(eff_dom_min_world[0], 4),
-            round(eff_dom_min_world[1], 4),
-            round(eff_dom_min_world[2], 4),
-            nx,
-            ny,
-            nz,
-            round(dx, 5),
-        )
-        c_combined_hash = hash(dom_sig_c) if sd.curve_data is not None else 0
-        prev_hashes = _MASK_LAST_HASH.get(uid, (0, 0, 0, 0, 0))
-        if len(prev_hashes) < 5:
-            prev_hashes = (0, 0, 0, 0, 0)
-        if sd.col_mask is not None and sd.solid_hash != prev_hashes[0]:
-            eng.set_solid_mask(sd.col_mask)
-        if sd.emit_mask is not None and sd.emit_hash != prev_hashes[1]:
-            eng.set_emitter_mask(sd.emit_mask)
-        if sd.curve_data is not None and c_combined_hash != prev_hashes[2]:
-            eng.set_curve_guide(sd.curve_data[0], eff_dom_min_world, dx, sd.params.curve_radius, cyclic=sd.curve_data[1])
-        elif sd.curve_data is None and prev_hashes[2] != 0:
-            eng.set_curve_guide(None, eff_dom_min_world, dx, sd.params.curve_radius, cyclic=False)
-        burn_combo_hash = hash((sd.burn_hash, round(sd.surface_fuel, 3))) if sd.burn_mask is not None else 0
-        if frame <= start_f or burn_combo_hash != prev_hashes[3]:
-            eng.set_burnable_mask(sd.burn_mask, sd.surface_fuel)
-        if sd.solid_vel_data is not None and sd.svel_hash != prev_hashes[4]:
-            eng.set_solid_velocity(sd.solid_vel_data[0], sd.solid_vel_data[1], sd.solid_vel_data[2])
-        cur_hashes = (sd.solid_hash, sd.emit_hash, c_combined_hash, burn_combo_hash, sd.svel_hash)
-        if cur_hashes != prev_hashes:
-            _MASK_LAST_HASH[uid] = cur_hashes
-
         if steps > 0:
             base_f = frame - steps + 1
             for sf in range(base_f, frame + 1):
-                sd.params.frame_index = sf
-                eng.step(sd.params)
+                is_init_step = did_reset and (sf == base_f)
+                em_active = _is_emitter_active(sf, sd_base.params.source_frames, sd_base.params.pulse_interval)
+                new_origin, new_dims = ns.plan_domainless_grid(
+                    cur_origin=None if (is_init_step or eng is None) else tuple(eng.dom_offset_voxels),
+                    cur_dims=None if (is_init_step or eng is None) else (eng.nx, eng.ny, eng.nz),
+                    active_bbox=None if (is_init_step or eng is None) else eng.last_bbox,
+                    emitter_world=sd_base.e_world,
+                    dx=dx,
+                    padding_voxels=sd_base.grid_padding,
+                    max_extent=sd_base.max_grid_extent,
+                    close_floor=sd_base.close_floor,
+                    floor_z=sd_base.floor_z,
+                    extra_world_bounds=sd_base.extra_world_bounds,
+                    emitter_active=em_active,
+                )
+                grid_changed = False
+                if is_init_step or eng is None:
+                    eng = _get_engine(uid, new_dims[0], new_dims[1], new_dims[2])
+                    eng.reset()
+                    eng.set_origin(*new_origin)
+                    grid_changed = True
+                elif new_origin != tuple(eng.dom_offset_voxels) or new_dims != (eng.nx, eng.ny, eng.nz):
+                    shift = (
+                        new_origin[0] - eng.dom_offset_voxels[0],
+                        new_origin[1] - eng.dom_offset_voxels[1],
+                        new_origin[2] - eng.dom_offset_voxels[2],
+                    )
+                    eng.reframe(new_dims[0], new_dims[1], new_dims[2], shift[0], shift[1], shift[2])
+                    grid_changed = True
+
+                eff_dom_min_world = _apply_grid_bounds_and_upload_masks(
+                    eng,
+                    sd_base,
+                    uid,
+                    sf,
+                    start_f,
+                    did_reset=is_init_step,
+                    grid_changed=grid_changed or (sf == base_f),
+                )
+                sd_base.params.frame_index = sf
+                eng.step(sd_base.params)
+        else:
+            assert eng is not None
+            eff_dom_min_world = eng.world_min(dx)
+
+        assert eng is not None
+        nx, ny, nz = eng.nx, eng.ny, eng.nz
         parts_norm = eng.get_particles()
         pvels_norm = eng.get_particle_velocities()
         ptemps_norm = eng.get_particle_temps()
@@ -3685,52 +3612,16 @@ def _on_shape_mode_update(self: "PyroSmokeFireSolverNode", context: Any) -> None
     _tag_all_viewports_redraw()
 
 
-def _fit_domain_to_curve(
-    solver_node: "PyroSmokeFireSolverNode",
-    host_obj: bpy.types.Object,
-    curve_obj: bpy.types.Object,
-) -> None:
-    sampled = _sample_curve_guide(curve_obj, 0.42)
-    if sampled is not None:
-        _pts_tans, _cyclic, _chash, (mins, maxs) = sampled
-    elif hasattr(curve_obj, "bound_box"):
-        corners = np.array(
-            [tuple(curve_obj.matrix_world @ mathutils.Vector(c)) for c in curve_obj.bound_box],
-            dtype=np.float32,
-        )
-        mins = tuple(float(v) for v in corners.min(axis=0))
-        maxs = tuple(float(v) for v in corners.max(axis=0))
-    else:
-        return
-
-    pad_xy = 0.9
-    pad_z_low = 0.5
-    pad_z_high = 1.6
-    size = (
-        float(max(2.0, maxs[0] - mins[0] + 2.0 * pad_xy)),
-        float(max(2.0, maxs[1] - mins[1] + 2.0 * pad_xy)),
-        float(max(2.2, maxs[2] - mins[2] + pad_z_low + pad_z_high)),
-    )
-    cx = 0.5 * float(mins[0] + maxs[0])
-    cy = 0.5 * float(mins[1] + maxs[1])
-    cz = 0.5 * (float(mins[2] - pad_z_low) + float(maxs[2] + pad_z_high))
-    host_loc = host_obj.matrix_world.translation
-    dom_off = (cx - float(host_loc.x), cy - float(host_loc.y), cz - float(host_loc.z))
-    _apply_param_to_node_and_modifiers(solver_node, "Domain Size", size)
-    _apply_param_to_node_and_modifiers(solver_node, "Domain Offset", dom_off)
-
-
 def bind_curve_to_solver(
     solver_node: "PyroSmokeFireSolverNode",
     host_obj: bpy.types.Object,
     curve_obj: bpy.types.Object,
     set_preset: bool = True,
 ) -> None:
-    """Bind a Blender CURVE object as the solver's flow path and fit domain bounds."""
+    """Bind a Blender CURVE object as the solver's flow path (domain-less grid tracks curve automatically)."""
     if set_preset and getattr(solver_node, "preset", "") != "CURVE_PATH":
         solver_node.preset = "CURVE_PATH"
     _apply_param_to_node_and_modifiers(solver_node, "Guide Curve", curve_obj)
-    _fit_domain_to_curve(solver_node, host_obj, curve_obj)
     _reset_solver_state_for_uid(getattr(solver_node, "solver_uid", ""))
 
 
@@ -3796,7 +3687,7 @@ class PyroSmokeFireSolverNode(bpy.types.GeometryNodeCustomGroup):
             ("FIRE_TORNADO", "Swirling Fire Tornado", "Tall twisting fire tornado vortex with tight swirl & smooth plume"),
             ("SURFACE_BURN", "Surface Fire Spread", "Creeping ignition propagation across flammable geometry & collections"),
             ("FLAME_PULSE_JET", "Pulse Cannon / Flamethrower", "Repeating periodic pyrotechnic blast bursts with Air Drag & Dual Plasma"),
-            ("MOVING_BLAZE", "Adaptive Moving Blaze", "Sparse Adaptive Domain auto-tracking moving emitters with Auto Fire Light"),
+            ("MOVING_BLAZE", "Moving Blaze", "Domain-less unbounded sparse tracking for moving emitters with Auto Fire Light"),
         ],
         default="CAMPFIRE",
         update=_on_preset_update,
@@ -3983,7 +3874,7 @@ def draw_solver_sidebar_ui(solver_node: "PyroSmokeFireSolverNode", layout: bpy.t
     if eng is not None:
         act_t, tot_t = eng.get_sparse_tile_stats()
         if tot_t > 0:
-            tile_str = f" | Tiles {act_t}/{tot_t}"
+            tile_str = f" | {eng.nx}x{eng.ny}x{eng.nz} ({act_t}/{tot_t} tiles)"
     col_bk.label(text=sc.GLOBAL_SIM_CACHE.get_status_label(solver_node.solver_uid) + tile_str, icon="INFO")
 
     vp_mode = gv.get_viewport_mode()
@@ -4075,11 +3966,11 @@ class PYROGRAN_OT_clear_solver_cache(bpy.types.Operator):
 
 
 class PYROGRAN_OT_bind_selected_curve(bpy.types.Operator):
-    """Bind the selected Blender Curve object to Guide Curve and auto-fit domain"""
+    """Bind the selected Blender Curve object to Guide Curve for domain-less curve flow"""
 
     bl_idname = "pyrogran.bind_selected_curve"
     bl_label = "Use Selected Curve Path"
-    bl_description = "Assign selected Curve object to Guide Curve and auto-fit domain around its path"
+    bl_description = "Assign selected Curve object to Guide Curve; domain-less grid follows its path automatically"
     bl_options = {"REGISTER", "UNDO"}
     solver_uid: bpy.props.StringProperty(
         description="Target solver UID that will follow the selected Curve",
@@ -4167,12 +4058,7 @@ class PYROGRAN_OT_export_vdb_sequence(bpy.types.Operator):
                 sd_v = _build_solver_params(sn_node, host_obj, scene, mod, top_tree, wstack)
                 eng = _ENGINES.get(sn_node.solver_uid)
                 if eng is not None:
-                    ox, oy, oz = eng.dom_offset_voxels
-                    dom_min_w = (
-                        sd_v.dom_min_base[0] + ox * sd_v.dx,
-                        sd_v.dom_min_base[1] + oy * sd_v.dx,
-                        sd_v.dom_min_base[2] + oz * sd_v.dx,
-                    )
+                    dom_min_w = eng.world_min(sd_v.dx)
                     vdb_path = os.path.join(out_dir, f"{sn_node.preset.lower()}_{f:04d}.vdb")
                     vx.export_vdb_frame(
                         vdb_path,

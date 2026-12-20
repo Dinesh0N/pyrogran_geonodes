@@ -523,7 +523,7 @@ def get_or_create_native_shockwave_group(name: str = "PG Native Shockwave Ring")
     nt = bpy.data.node_groups.get(name)
     if _tree_has_sockets(
         nt,
-        ("Enable Shockwave", "Shockwave Radius", "Shockwave Speed", "Domain Offset", "Shockwave Material"),
+        ("Enable Shockwave", "Shockwave Radius", "Shockwave Speed", "Shockwave Center", "Shockwave Material"),
         ("Geometry",),
     ):
         if nt is not None and not getattr(nt, "description", ""):
@@ -540,7 +540,7 @@ def get_or_create_native_shockwave_group(name: str = "PG Native Shockwave Ring")
     sn._ensure_socket(nt, "Enable Shockwave", "INPUT", "NodeSocketBool", False, node_kind=node_kind)
     sn._ensure_socket(nt, "Shockwave Radius", "INPUT", "NodeSocketFloat", 3.2, 0.2, 20.0, node_kind=node_kind)
     sn._ensure_socket(nt, "Shockwave Speed", "INPUT", "NodeSocketFloat", 1.2, 0.05, 8.0, node_kind=node_kind)
-    sn._ensure_socket(nt, "Domain Offset", "INPUT", "NodeSocketVector", (0.0, 0.0, 1.68), node_kind=node_kind)
+    sn._ensure_socket(nt, "Shockwave Center", "INPUT", "NodeSocketVector", (0.0, 0.0, 0.0), node_kind=node_kind)
     sn._ensure_socket(nt, "Shockwave Material", "INPUT", "NodeSocketMaterial", shock_mat, node_kind=node_kind)
     sn._ensure_socket(nt, "Geometry", "OUTPUT", "NodeSocketGeometry", node_kind=node_kind)
 
@@ -590,7 +590,7 @@ def get_or_create_native_shockwave_group(name: str = "PG Native Shockwave Ring")
 
     flat_xy = _new_vec_math(nt, "MULTIPLY", (160, -300))
     flat_xy.inputs[1].default_value = (1.0, 1.0, 0.0)
-    nt.links.new(in_n.outputs["Domain Offset"], flat_xy.inputs[0])
+    nt.links.new(in_n.outputs["Shockwave Center"], flat_xy.inputs[0])
 
     lift_z = _new_vec_math(nt, "ADD", (300, -300))
     lift_z.inputs[1].default_value = (0.0, 0.0, 0.04)
@@ -752,8 +752,6 @@ def _wire_native_fx_pipeline(
     nt.links.new(in_node.outputs["Enable Shockwave"], g_shock.inputs["Enable Shockwave"])
     nt.links.new(in_node.outputs["Shockwave Radius"], g_shock.inputs["Shockwave Radius"])
     nt.links.new(in_node.outputs["Shockwave Speed"], g_shock.inputs["Shockwave Speed"])
-    if "Domain Offset" in in_node.outputs:
-        nt.links.new(in_node.outputs["Domain Offset"], g_shock.inputs["Domain Offset"])
     nt.links.new(in_node.outputs["Shockwave Material"], g_shock.inputs["Shockwave Material"])
 
     g_core = nt.nodes.new("GeometryNodeGroup")
@@ -949,7 +947,6 @@ def get_or_create_modular_pyro_group(
         nt.description = tt.NODE_DESCRIPTIONS[node_kind]
     default_mat = sb.get_or_create_pyro_material()
     _add_shared_fx_interface(nt, default_mat, include_solver_inputs=False, node_kind=node_kind)
-    sn._ensure_socket(nt, "Domain Offset", "INPUT", "NodeSocketVector", (0.0, 0.0, 1.68), node_kind=node_kind)
 
     in_node = nt.nodes.new("NodeGroupInput")
     in_node.location = (-1320, 0)
@@ -986,7 +983,6 @@ def get_or_create_modular_pyro_group(
     nt.links.new(mod_shp.outputs["Pyro Modules"], mod_frc.inputs["Pyro Modules"])
     nt.links.new(mod_frc.outputs["Pyro Modules"], mod_dom.inputs["Pyro Modules"])
     nt.links.new(mod_dom.outputs["Pyro Modules"], mod_lk.inputs["Pyro Modules"])
-    nt.links.new(in_node.outputs["Domain Offset"], mod_dom.inputs["Domain Offset"])
 
     frm_core = _new_frame(nt, "Core C++20 Sparse-Tile Solver", (0.28, 0.16, 0.16))
     solver = nt.nodes.new("PyroSmokeFireSolverNode")

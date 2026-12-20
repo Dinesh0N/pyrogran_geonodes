@@ -9,11 +9,14 @@ from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Any, Dict, Optional, Tuple
 
-import bpy
+try:
+    import bpy  # type: ignore[import-not-found]
+except Exception:
+    bpy = None  # type: ignore[assignment]
 import numpy as np
 
 
-_DISK_MAGIC = b"PGFC0004"
+_DISK_MAGIC = b"PGFC0005"
 _HEADER_STRUCT = struct.Struct("<8s13i4f")
 
 
@@ -77,37 +80,39 @@ class VoxelSimulationCache:
     def _sig_hash(self, sig: Tuple[Any, ...]) -> str:
         return hashlib.blake2b(repr(sig).encode("utf-8"), digest_size=8).hexdigest()
 
-    def _disk_path(self, uid: str, frame: int, nx: int, ny: int, nz: int, sig: Tuple[Any, ...]) -> Optional[str]:
-        bp = getattr(bpy.data, "filepath", "") or ""
+    def _disk_path(self, uid: str, frame: int, sig: Tuple[Any, ...]) -> Optional[str]:
+        bp = getattr(getattr(bpy, "data", None), "filepath", "") or ""
         if not bp:
             return None
         base_dir = os.path.splitext(bp)[0] + "_pgcache"
         h = self._sig_hash(sig)
-        return os.path.join(base_dir, f"{uid}_{nx}x{ny}x{nz}_{h}_f{frame:04d}.pgc")
+        return os.path.join(base_dir, f"{uid}_dl_{h}_f{frame:04d}.pgc")
 
     def _find_entry(
         self,
         uid: str,
         frame: int,
         sig: Tuple[Any, ...],
-        nx: int,
-        ny: int,
-        nz: int,
+        nx: int = 0,
+        ny: int = 0,
+        nz: int = 0,
         allow_disk: bool = False,
+        match_dims: bool = False,
     ) -> Optional[Tuple[CachedFrame, str]]:
         b = self._store.get(uid)
         entry = b.get(frame) if b is not None else None
         if entry is not None:
-            if entry.sig == sig and entry.nx == nx and entry.ny == ny and entry.nz == nz:
+            dims_ok = (not match_dims) or (entry.nx == nx and entry.ny == ny and entry.nz == nz)
+            if entry.sig == sig and dims_ok:
                 b.move_to_end(frame)
                 return entry, "RAM Hit"
             self.invalidate_from(uid, frame)
             return None
 
         if allow_disk:
-            path = self._disk_path(uid, frame, nx, ny, nz, sig)
+            path = self._disk_path(uid, frame, sig)
             if path and os.path.isfile(path):
-                loaded = self._load_disk(path, sig, nx, ny, nz)
+                loaded = self._load_disk(path, sig, nx, ny, nz, match_dims=match_dims)
                 if loaded is not None:
                     self._insert_ram(uid, frame, loaded)
                     return loaded, "Disk Hit"
@@ -133,7 +138,7 @@ class VoxelSimulationCache:
             Tuple[float, float, float, float],
         ]
     ]:
-        found = self._find_entry(uid, frame, sig, nx, ny, nz, allow_disk=allow_disk)
+        found = self._find_entry(uid, frame, sig, nx, ny, nz, allow_disk=allow_disk, match_dims=True)
         if found is None:
             return None
         entry, hit_label = found
@@ -148,14 +153,54 @@ class VoxelSimulationCache:
             entry.light_info,
         )
 
+    def restore_domainless(
+        self,
+        uid: str,
+        frame: int,
+        sig: Tuple[Any, ...],
+        allow_disk: bool = False,
+    ) -> Optional[
+        Tuple[
+            Tuple[int, int, int],
+            Tuple[int, int, int, int, int, int],
+            np.ndarray,
+            np.ndarray,
+            np.ndarray,
+            np.ndarray,
+            Tuple[int, int, int],
+            Tuple[float, float, float, float],
+        ]
+    ]:
+        """Restore dynamic-grid domain-less cached frame including its per-frame (nx, ny, nz) & world origin."""
+        found = self._find_entry(uid, frame, sig, allow_disk=allow_disk, match_dims=False)
+        if found is None:
+            return None
+        entry, hit_label = found
+        self.stats[uid] = {"last": hit_label}
+        sub_f32 = (
+            np.ascontiguousarray(entry.sub_f16, dtype=np.float32).ravel()
+            if entry.sub_f16.size > 0
+            else np.empty((0,), dtype=np.float32)
+        )
+        return (
+            (int(entry.nx), int(entry.ny), int(entry.nz)),
+            entry.bbox,
+            sub_f32,
+            np.asarray(entry.part_f16, dtype=np.float32),
+            np.asarray(entry.pvel_f16, dtype=np.float32),
+            np.asarray(entry.ptemp_f16, dtype=np.float32),
+            entry.dom_shift,
+            entry.light_info,
+        )
+
     def restore_compact(
         self,
         uid: str,
         frame: int,
         sig: Tuple[Any, ...],
-        nx: int,
-        ny: int,
-        nz: int,
+        nx: int = 0,
+        ny: int = 0,
+        nz: int = 0,
         allow_disk: bool = False,
     ) -> Optional[
         Tuple[
@@ -169,7 +214,7 @@ class VoxelSimulationCache:
         ]
     ]:
         """Restore only active-bbox float32 DFT values without clearing/writing full-grid buffers."""
-        found = self._find_entry(uid, frame, sig, nx, ny, nz, allow_disk=allow_disk)
+        found = self._find_entry(uid, frame, sig, nx, ny, nz, allow_disk=allow_disk, match_dims=False)
         if found is None:
             return None
         entry, hit_label = found
@@ -237,7 +282,7 @@ class VoxelSimulationCache:
         self._insert_ram(uid, frame, entry)
         self.stats[uid] = {"last": "Sim+Disk" if write_disk else "Sim+RAM"}
         if write_disk:
-            path = self._disk_path(uid, frame, nx, ny, nz, sig)
+            path = self._disk_path(uid, frame, sig)
             if path:
                 self._save_disk(path, entry)
 
@@ -380,7 +425,13 @@ class VoxelSimulationCache:
             pass
 
     def _load_disk(
-        self, path: str, sig: Tuple[Any, ...], nx: int, ny: int, nz: int
+        self,
+        path: str,
+        sig: Tuple[Any, ...],
+        nx: int = 0,
+        ny: int = 0,
+        nz: int = 0,
+        match_dims: bool = False,
     ) -> Optional[CachedFrame]:
         try:
             with open(path, "rb") as fp:
@@ -391,7 +442,9 @@ class VoxelSimulationCache:
                 magic, fnx, fny, fnz, x0, y0, z0, x1, y1, z1, p_cnt = vals[:11]
                 dom_shift = (int(vals[11]), int(vals[12]), int(vals[13]))
                 light_info = (float(vals[14]), float(vals[15]), float(vals[16]), float(vals[17]))
-                if magic != _DISK_MAGIC or fnx != nx or fny != ny or fnz != nz:
+                if magic != _DISK_MAGIC:
+                    return None
+                if match_dims and (fnx != nx or fny != ny or fnz != nz):
                     return None
                 raw = fp.read()
             vox_cnt = max(0, (x1 - x0) * (y1 - y0) * (z1 - z0) * 3)
@@ -417,9 +470,9 @@ class VoxelSimulationCache:
                 ptemp = arr[o2:].copy()
             return CachedFrame(
                 sig=sig,
-                nx=nx,
-                ny=ny,
-                nz=nz,
+                nx=int(fnx),
+                ny=int(fny),
+                nz=int(fnz),
                 bbox=(x0, y0, z0, x1, y1, z1),
                 sub_f16=sub,
                 part_f16=part,
