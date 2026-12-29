@@ -16,7 +16,7 @@ ADDON_DIR = Path(__file__).resolve().parent.parent
 if str(ADDON_DIR) not in sys.path:
     sys.path.insert(0, str(ADDON_DIR))
 
-from tests.test_inferno_features import SolverParams, _load_lib, _make_base_params  # noqa: E402
+from tests.test_inferno_features import _load_lib, _make_base_params  # noqa: E402
 
 
 def _measure_detail_metrics(lib: ctypes.CDLL, handle: int, nx: int, ny: int, nz: int, dx: float, bbox: tuple[int, ...]) -> tuple[float, float, float, float, int]:

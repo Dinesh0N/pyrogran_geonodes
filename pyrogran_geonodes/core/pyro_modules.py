@@ -144,7 +144,7 @@ def _make_passthrough_tree(
     if nt is None:
         nt = bpy.data.node_groups.new(name=tname, type="GeometryNodeTree")
     nt.nodes.clear()
-    nt.interface.clear()
+    # Preserve existing interface sockets when rebuilding so external links remain intact
 
     if node_kind and hasattr(nt, "description"):
         nt.description = tt.get_node_description(node_kind)
@@ -168,7 +168,13 @@ def _make_passthrough_tree(
     cur_geom = in_n.outputs["Pyro Modules"]
 
     for panel_title, default_closed, specs in panels_and_specs:
-        pnl = nt.interface.new_panel(panel_title, default_closed=default_closed)
+        pnl = None
+        for item in nt.interface.items_tree:
+            if getattr(item, "item_type", "") == "PANEL" and item.name == panel_title:
+                pnl = item
+                break
+        if pnl is None:
+            pnl = nt.interface.new_panel(panel_title, default_closed=default_closed)
         pdesc = tt.get_panel_description(panel_title)
         if pdesc and hasattr(pnl, "description"):
             pnl.description = pdesc
@@ -207,7 +213,7 @@ def _make_passthrough_tree(
             cur_geom = st.outputs["Geometry"]
 
     nt.links.new(cur_geom, out_n.inputs["Pyro Modules"])
-    for oname, otype in extra_outputs:
+    for oname, _otype in extra_outputs:
         if oname in in_n.outputs and oname in out_n.inputs:
             nt.links.new(in_n.outputs[oname], out_n.inputs[oname])
     return nt
@@ -217,6 +223,17 @@ def _on_mod_prop_update(self: Any, context: Any) -> None:
     scene = getattr(context, "scene", None) or (bpy.data.scenes[0] if bpy.data.scenes else None)
     if scene is not None:
         from . import solver_node as sn
+        # Reset downstream solver state so enum changes (advection/combustion/shape) re-sim cleanly
+        try:
+            owner_tree = getattr(self, "id_data", None)
+            if owner_tree is not None:
+                for n in owner_tree.nodes:
+                    if getattr(n, "bl_idname", "") == "PyroSmokeFireSolverNode":
+                        uid = getattr(n, "solver_uid", "")
+                        if uid:
+                            sn._reset_solver_state_for_uid(uid)
+        except Exception:
+            pass
         sn._on_frame_change_post(scene)
 
 
@@ -251,7 +268,29 @@ class _PyroModuleBase(bpy.types.GeometryNodeCustomGroup):
         tt.sync_node_instance_socket_tooltips(self, node_kind=self.bl_idname)
 
     def copy(self, node) -> None:
-        self.init(None)
+        self.use_custom_color = getattr(node, "use_custom_color", True)
+        self.color = tuple(getattr(node, "color", self._color_rgb()))
+        src_tree = getattr(node, "node_tree", None)
+        if src_tree is not None:
+            new_tree = src_tree.copy()
+            new_tree.name = f".PG_Mod_{self._prefix()}_{uuid.uuid4().hex[:8]}"
+            self.node_tree = new_tree
+        else:
+            self.init(None)
+        for prop in ("shape_mode", "combustion_mode", "advection_mode", "flame_color"):
+            if hasattr(node, prop) and hasattr(self, prop):
+                try:
+                    setattr(self, prop, getattr(node, prop))
+                except Exception:
+                    pass
+        for s_in in getattr(node, "inputs", ()):
+            dst = self.inputs.get(s_in.name)
+            if dst is not None and hasattr(s_in, "default_value") and hasattr(dst, "default_value"):
+                try:
+                    dst.default_value = s_in.default_value
+                except Exception:
+                    pass
+        tt.sync_node_instance_socket_tooltips(self, node_kind=self.bl_idname)
 
     def draw_buttons(self, context, layout) -> None:
         # Keep module canvas pure and aligned with Blender's Design System (Principled BSDF look)
@@ -352,7 +391,7 @@ class PyroCombustionNode(_PyroModuleBase):
                 False,
                 [
                     ("Burn Rate", "NodeSocketFloat", 1.6, 0.05, 10.0),
-                    ("Flame Temp", "NodeSocketFloat", 2650.0, 500.0, 4000.0),
+                    ("Flame Temp", "NodeSocketFloat", 2650.0, 200.0, 4000.0),
                     ("Flame Expansion", "NodeSocketFloat", 0.35, -3.5, 10.0),
                     ("Oxygen Rate", "NodeSocketFloat", 1.0, 0.1, 3.0),
                     ("Premixed Blue Base", "NodeSocketFloat", 0.35, 0.0, 2.0),
@@ -424,7 +463,7 @@ class PyroShapingNode(_PyroModuleBase):
                 True,
                 [
                     ("Disturbance", "NodeSocketFloat", 0.0, 0.0, 10.0),
-                    ("Advection Reflection", "NodeSocketFloat", 0.85, 0.0, 1.0),
+                    ("Advection Reflection", "NodeSocketFloat", 0.0, 0.0, 1.0),
                     ("Shredding", "NodeSocketFloat", 0.0, 0.0, 5.0),
                     ("Viscosity", "NodeSocketFloat", 0.0, 0.0, 1.0),
                     ("Air Drag", "NodeSocketFloat", 0.35, 0.0, 5.0),
@@ -436,7 +475,7 @@ class PyroShapingNode(_PyroModuleBase):
                 [
                     ("Flame Curl Detail", "NodeSocketFloat", 1.0, 0.1, 4.0),
                     ("Flame Sharpness", "NodeSocketFloat", 1.0, 0.25, 3.0),
-                    ("Volume Smoothness", "NodeSocketFloat", 0.72, 0.0, 1.0),
+                    ("Volume Smoothness", "NodeSocketFloat", 0.14, 0.0, 1.0),
                 ],
             ),
         ]
@@ -632,7 +671,7 @@ def collect_modular_overrides(
     visited: set[int] = set()
     ordered_modules: List[bpy.types.Node] = []
 
-    def _walk(sock: bpy.types.NodeSocket, depth: int = 0) -> None:
+    def _walk(sock: bpy.types.NodeSocket, depth: int = 0, cur_stack: Tuple[Tuple[bpy.types.Node, bpy.types.NodeTree], ...] = wrapper_stack) -> None:
         if depth > 24:
             return
         snode = sock.node
@@ -640,6 +679,18 @@ def collect_modular_overrides(
         links = lmap.get(sock.as_pointer(), ()) if lmap is not None else sock.links
         for lk in links:
             fn = lk.from_node
+            if fn.bl_idname == "NodeReroute":
+                in_s = fn.inputs.get("Input") or (fn.inputs[0] if len(fn.inputs) > 0 else None)
+                if in_s is not None and in_s.is_linked:
+                    _walk(in_s, depth + 1, cur_stack)
+                continue
+            if fn.bl_idname == "NodeGroupInput" and cur_stack:
+                parent_node, _parent_tree = cur_stack[-1]
+                from_name = lk.from_socket.name if getattr(lk, "from_socket", None) is not None else ""
+                p_in = parent_node.inputs.get(from_name)
+                if p_in is not None and p_in.is_linked:
+                    _walk(p_in, depth + 1, cur_stack[:-1])
+                continue
             ptr = fn.as_pointer()
             if ptr in visited:
                 continue
@@ -648,11 +699,11 @@ def collect_modular_overrides(
             for inp_nm in ("Pyro Modules", "Geometry"):
                 in_s = fn.inputs.get(inp_nm)
                 if in_s is not None and in_s.is_linked:
-                    _walk(in_s, depth + 1)
+                    _walk(in_s, depth + 1, cur_stack)
             if fn.bl_idname in _MODULE_TYPE_MAP:
                 ordered_modules.append(fn)
 
-    _walk(mod_sock, 0)
+    _walk(mod_sock, 0, wrapper_stack)
 
     for mnode in ordered_modules:
         mtype = _MODULE_TYPE_MAP[mnode.bl_idname]
@@ -660,19 +711,20 @@ def collect_modular_overrides(
         own_tree = getattr(mnode, "id_data", top_tree)
         own_stack = () if own_tree == top_tree else wrapper_stack
 
-        def _val(name: str, default: Any = None) -> Any:
-            s = mnode.inputs.get(name)
+        def _val(name: str, default: Any = None, _mn: Any = mnode, _os: Any = own_stack) -> Any:
+            s = _mn.inputs.get(name)
             if s is None:
                 return default
-            return sn._resolve_socket_value(
-                mnode,
+            res = sn._resolve_socket_value(
+                _mn,
                 name,
-                own_stack,
+                _os,
                 mod,
                 top_tree,
                 iface_map=iface_map,
                 link_maps=link_maps,
             )
+            return default if res is None else res
 
         if mtype == "SOURCE":
             for nm in (
@@ -773,10 +825,18 @@ def collect_modular_overrides(
             lookdev_overrides["smoke_opacity"] = _val("Smoke Mult", 1.0)
             lookdev_overrides["fire_temp_shift"] = _val("Heat Tint", 0.0)
             st = _val("Smoke Tint", (1.0, 1.0, 1.0))
-            lookdev_overrides["smoke_tint"] = tuple(float(v) for v in st[:3]) if hasattr(st, "__len__") else (1.0, 1.0, 1.0)
+            lookdev_overrides["smoke_tint"] = (
+                tuple(float(v) for v in st[:3])
+                if hasattr(st, "__len__") and len(st) >= 3
+                else (1.0, 1.0, 1.0)
+            )
             lookdev_overrides["blackbody_blend"] = _val("Blackbody Blend", 0.16)
             sht = _val("Shadow Tint", (0.34, 0.34, 0.38))
-            lookdev_overrides["shadow_tint"] = tuple(float(v) for v in sht[:3]) if hasattr(sht, "__len__") else (0.34, 0.34, 0.38)
+            lookdev_overrides["shadow_tint"] = (
+                tuple(float(v) for v in sht[:3])
+                if hasattr(sht, "__len__") and len(sht) >= 3
+                else (0.34, 0.34, 0.38)
+            )
             lookdev_overrides["anisotropy"] = _val("Anisotropy", 0.28)
             lookdev_overrides["pyro_detail_scale"] = _val("Pyro Detail Scale", 1.0)
 

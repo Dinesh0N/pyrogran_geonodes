@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
-from typing import Any, Dict, Tuple
+from typing import Any, Optional, Tuple
 import bpy
 
-from . import pyro_modules as pm
 from . import shader_builder as sb
 from . import solver_node as sn
 from . import tooltips as tt
@@ -16,6 +15,7 @@ def set_gn_modifier_input(
     identifier: str,
     value: Any,
     obj: bpy.types.Object | None = None,
+    update_obj: bool = True,
 ) -> bool:
     """Set a Geometry Nodes modifier input using Blender 5.3 RNA properties API."""
     props = getattr(modifier, "properties", None)
@@ -23,16 +23,19 @@ def set_gn_modifier_input(
     if inputs is not None:
         sock = getattr(inputs, identifier, None)
         if sock is not None and hasattr(sock, "value"):
-            sock.value = value
-            if obj is not None:
-                obj.update_tag()
-            return True
+            try:
+                sock.value = value
+                if update_obj and obj is not None:
+                    obj.update_tag()
+                return True
+            except (TypeError, ValueError):
+                pass
     try:
         modifier[identifier] = value
-        if obj is not None:
+        if update_obj and obj is not None:
             obj.update_tag()
         return True
-    except Exception:
+    except (TypeError, ValueError, KeyError):
         return False
 
 
@@ -41,17 +44,27 @@ def sync_gn_modifier_defaults(modifier: bpy.types.Modifier, obj: bpy.types.Objec
     nt = getattr(modifier, "node_group", None)
     if nt is None:
         return
+    changed = False
     for item in nt.interface.items_tree:
         if getattr(item, "item_type", "SOCKET") != "SOCKET" or getattr(item, "in_out", None) != "INPUT":
             continue
         if not hasattr(item, "default_value"):
             continue
+        stype = getattr(item, "socket_type", "")
         val = item.default_value
-        if val is None and getattr(item, "socket_type", "") not in ("NodeSocketMaterial", "NodeSocketObject"):
+        if val is None and stype not in ("NodeSocketMaterial", "NodeSocketObject", "NodeSocketCollection"):
             continue
-        if hasattr(val, "__len__") and not isinstance(val, str):
-            val = tuple(float(v) for v in val)
-        set_gn_modifier_input(modifier, item.identifier, val, obj)
+        if hasattr(val, "__len__") and not isinstance(val, (str, bytes)):
+            if "Int" in stype:
+                val = tuple(int(v) for v in val)
+            elif "Bool" in stype:
+                val = tuple(bool(v) for v in val)
+            else:
+                val = tuple(float(v) for v in val)
+        if set_gn_modifier_input(modifier, item.identifier, val, obj=None, update_obj=False):
+            changed = True
+    if changed and obj is not None:
+        obj.update_tag()
 
 
 def _new_math(nt: bpy.types.NodeTree, op: str, loc: Tuple[float, float]) -> bpy.types.Node:
@@ -79,14 +92,22 @@ def _new_frame(nt: bpy.types.NodeTree, label: str, color: Tuple[float, float, fl
 
 def _tree_has_sockets(
     nt: Optional[bpy.types.NodeTree],
-    req_inputs: Tuple[str, ...],
-    req_outputs: Tuple[str, ...],
+    req_inputs: Tuple[Any, ...],
+    req_outputs: Tuple[Any, ...],
 ) -> bool:
     """Return True if an existing NodeTree already has nodes and all expected interface sockets."""
     if nt is None or len(nt.nodes) == 0:
         return False
-    return all(sn._find_interface_socket(nt, nm, "INPUT") is not None for nm in req_inputs) and all(
-        sn._find_interface_socket(nt, nm, "OUTPUT") is not None for nm in req_outputs
+
+    def _matches(spec: Any, in_out: str) -> bool:
+        if isinstance(spec, tuple):
+            nm, stype = spec
+            sock = sn._find_interface_socket(nt, nm, in_out)
+            return sock is not None and getattr(sock, "socket_type", stype) == stype
+        return sn._find_interface_socket(nt, spec, in_out) is not None
+
+    return all(_matches(sp, "INPUT") for sp in req_inputs) and all(
+        _matches(sp, "OUTPUT") for sp in req_outputs
     )
 
 
@@ -107,7 +128,6 @@ def get_or_create_native_voxel_emitter_group(
     if nt is None:
         nt = bpy.data.node_groups.new(name=name, type="GeometryNodeTree")
     nt.nodes.clear()
-    nt.interface.clear()
     if hasattr(nt, "description"):
         nt.description = tt.NODE_DESCRIPTIONS[node_kind]
 
@@ -178,7 +198,6 @@ def get_or_create_native_volume_polish_group(
     if nt is None:
         nt = bpy.data.node_groups.new(name=name, type="GeometryNodeTree")
     nt.nodes.clear()
-    nt.interface.clear()
     if hasattr(nt, "description"):
         nt.description = tt.NODE_DESCRIPTIONS[node_kind]
 
@@ -312,7 +331,7 @@ def get_or_create_native_sparks_group(name: str = "PG Native Sparks & Embers") -
 
     prob = _new_math(nt, "MULTIPLY", (-380, 60))
     prob.use_clamp = True
-    prob.inputs[1].default_value = 1.0 / 48.0
+    prob.inputs[1].default_value = 0.01
     nt.links.new(in_n.outputs["Sparks Density"], prob.inputs[0])
 
     rand_sel = nt.nodes.new("FunctionNodeRandomValue")
@@ -431,7 +450,6 @@ def get_or_create_native_ash_group(name: str = "PG Native Ash & Cinders") -> bpy
     if nt is None:
         nt = bpy.data.node_groups.new(name=name, type="GeometryNodeTree")
     nt.nodes.clear()
-    nt.interface.clear()
     if hasattr(nt, "description"):
         nt.description = tt.NODE_DESCRIPTIONS[node_kind]
 
@@ -455,7 +473,7 @@ def get_or_create_native_ash_group(name: str = "PG Native Ash & Cinders") -> bpy
 
     prob = _new_math(nt, "MULTIPLY", (-300, 20))
     prob.use_clamp = True
-    prob.inputs[1].default_value = 1.0 / 35.0
+    prob.inputs[1].default_value = 0.01
     nt.links.new(in_n.outputs["Ash Density"], prob.inputs[0])
 
     rand_sel = nt.nodes.new("FunctionNodeRandomValue")
@@ -532,7 +550,6 @@ def get_or_create_native_shockwave_group(name: str = "PG Native Shockwave Ring")
     if nt is None:
         nt = bpy.data.node_groups.new(name=name, type="GeometryNodeTree")
     nt.nodes.clear()
-    nt.interface.clear()
     if hasattr(nt, "description"):
         nt.description = tt.NODE_DESCRIPTIONS[node_kind]
 
@@ -556,9 +573,13 @@ def get_or_create_native_shockwave_group(name: str = "PG Native Shockwave Ring")
     sub1.inputs[1].default_value = 1.0
     nt.links.new(scene_time.outputs["Frame"], sub1.inputs[0])
 
+    clamp_f = _new_math(nt, "MAXIMUM", (-290, -140))
+    clamp_f.inputs[1].default_value = 0.0
+    nt.links.new(sub1.outputs["Value"], clamp_f.inputs[0])
+
     div_cycle = _new_math(nt, "DIVIDE", (-220, -140))
     div_cycle.inputs[1].default_value = 38.0
-    nt.links.new(sub1.outputs["Value"], div_cycle.inputs[0])
+    nt.links.new(clamp_f.outputs["Value"], div_cycle.inputs[0])
 
     mul_spd = _new_math(nt, "MULTIPLY", (-80, -140))
     nt.links.new(div_cycle.outputs["Value"], mul_spd.inputs[0])
@@ -588,13 +609,9 @@ def get_or_create_native_shockwave_group(name: str = "PG Native Shockwave Ring")
     nt.links.new(ring.outputs["Curve"], c2m.inputs["Curve"])
     nt.links.new(prof.outputs["Curve"], c2m.inputs["Profile Curve"])
 
-    flat_xy = _new_vec_math(nt, "MULTIPLY", (160, -300))
-    flat_xy.inputs[1].default_value = (1.0, 1.0, 0.0)
-    nt.links.new(in_n.outputs["Shockwave Center"], flat_xy.inputs[0])
-
     lift_z = _new_vec_math(nt, "ADD", (300, -300))
     lift_z.inputs[1].default_value = (0.0, 0.0, 0.04)
-    nt.links.new(flat_xy.outputs["Vector"], lift_z.inputs[0])
+    nt.links.new(in_n.outputs["Shockwave Center"], lift_z.inputs[0])
 
     xf = nt.nodes.new("GeometryNodeTransform")
     xf.location = (440, -60)
@@ -634,7 +651,6 @@ def get_or_create_native_flame_core_group(name: str = "PG Native Flame Core Shel
     if nt is None:
         nt = bpy.data.node_groups.new(name=name, type="GeometryNodeTree")
     nt.nodes.clear()
-    nt.interface.clear()
     if hasattr(nt, "description"):
         nt.description = tt.NODE_DESCRIPTIONS[node_kind]
 
@@ -680,10 +696,12 @@ def _wire_native_fx_pipeline(
     solver: bpy.types.Node,
     default_mat: bpy.types.Material,
     out_node: bpy.types.Node,
+    mat_socket: Optional[bpy.types.NodeSocket] = None,
 ) -> None:
     """Wire all native Blender sub-groups seamlessly around a `PyroSmokeFireSolverNode`."""
     frm_vol = _new_frame(nt, "Native Blender Volume & Voxelization", (0.20, 0.26, 0.34))
     frm_fx = _new_frame(nt, "Native Blender Secondary Particles & FX", (0.28, 0.22, 0.18))
+    eff_mat_sock = mat_socket if mat_socket is not None else in_node.outputs.get("Material")
 
     g_vox = nt.nodes.new("GeometryNodeGroup")
     g_vox.node_tree = get_or_create_native_voxel_emitter_group()
@@ -693,8 +711,8 @@ def _wire_native_fx_pipeline(
     nt.links.new(in_node.outputs["Geometry"], g_vox.inputs["Mesh"])
     nt.links.new(in_node.outputs["Native Voxel Preview"], g_vox.inputs["Enable Preview"])
     nt.links.new(in_node.outputs["Native Preview Voxel Size"], g_vox.inputs["Voxel Size"])
-    if "Material" in in_node.outputs:
-        nt.links.new(in_node.outputs["Material"], g_vox.inputs["Material"])
+    if eff_mat_sock is not None:
+        nt.links.new(eff_mat_sock, g_vox.inputs["Material"])
     else:
         g_vox.inputs["Material"].default_value = default_mat
 
@@ -710,8 +728,8 @@ def _wire_native_fx_pipeline(
     nt.links.new(in_node.outputs["Native Smooth Width"], g_pol.inputs["Smooth Width"])
     nt.links.new(in_node.outputs["Native Smooth Iterations"], g_pol.inputs["Smooth Iterations"])
     nt.links.new(in_node.outputs["Native Prune Threshold"], g_pol.inputs["Prune Threshold"])
-    if "Material" in in_node.outputs:
-        nt.links.new(in_node.outputs["Material"], g_pol.inputs["Material"])
+    if eff_mat_sock is not None:
+        nt.links.new(eff_mat_sock, g_pol.inputs["Material"])
     else:
         g_pol.inputs["Material"].default_value = default_mat
 
@@ -752,6 +770,8 @@ def _wire_native_fx_pipeline(
     nt.links.new(in_node.outputs["Enable Shockwave"], g_shock.inputs["Enable Shockwave"])
     nt.links.new(in_node.outputs["Shockwave Radius"], g_shock.inputs["Shockwave Radius"])
     nt.links.new(in_node.outputs["Shockwave Speed"], g_shock.inputs["Shockwave Speed"])
+    if "Shockwave Center" in in_node.outputs and "Shockwave Center" in g_shock.inputs:
+        nt.links.new(in_node.outputs["Shockwave Center"], g_shock.inputs["Shockwave Center"])
     nt.links.new(in_node.outputs["Shockwave Material"], g_shock.inputs["Shockwave Material"])
 
     g_core = nt.nodes.new("GeometryNodeGroup")
@@ -877,6 +897,9 @@ def _add_shared_fx_interface(
         nt, "Shockwave Speed", "INPUT", "NodeSocketFloat", 1.2, 0.05, 8.0, parent=pnl_fx, node_kind=node_kind
     )
     sn._ensure_socket(
+        nt, "Shockwave Center", "INPUT", "NodeSocketVector", (0.0, 0.0, 0.0), parent=pnl_fx, node_kind=node_kind
+    )
+    sn._ensure_socket(
         nt, "Shockwave Material", "INPUT", "NodeSocketMaterial", shock_mat, parent=pnl_fx, node_kind=node_kind
     )
     sn._ensure_socket(nt, "Flame Core Mesh", "INPUT", "NodeSocketBool", False, parent=pnl_fx, node_kind=node_kind)
@@ -994,5 +1017,12 @@ def get_or_create_modular_pyro_group(
 
     out_node = nt.nodes.new("NodeGroupOutput")
     out_node.location = (1380, 40)
-    _wire_native_fx_pipeline(nt, in_node, solver, default_mat, out_node)
+    _wire_native_fx_pipeline(
+        nt,
+        in_node,
+        solver,
+        default_mat,
+        out_node,
+        mat_socket=mod_lk.outputs.get("Material"),
+    )
     return nt

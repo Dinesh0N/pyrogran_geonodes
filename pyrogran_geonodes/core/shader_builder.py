@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any, Dict, List, Optional, Tuple
 import bpy
 
 
-_LAST_LOOKDEV_STATE: Dict[int, Tuple[Any, ...]] = {}
-_LAST_TIME_KEY: Optional[Tuple[float, int]] = None
+_NUMERIC_SUFFIX_RE = re.compile(r"\.\d{3,}$")
+_LAST_LOOKDEV_STATE: Dict[str, Tuple[Any, ...]] = {}
+_LAST_TIME_KEY: Optional[Tuple[float, Tuple[str, ...]]] = None
 
 
 def upgrade_all_pyro_shaders_in_blend() -> None:
@@ -23,9 +25,10 @@ def upgrade_all_pyro_shaders_in_blend() -> None:
             continue
         if nt.nodes.get("PG_RenderParityV4") is not None:
             continue
-        if mat.name in mat_to_style:
-            get_or_create_pyro_material(name=mat.name, style=mat_to_style[mat.name], force_rebuild=True)
-        elif mat.name == "PG_EmberGlow_Mat" or nt.nodes.get("PG_EmberRamp") is not None:
+        base_name = _NUMERIC_SUFFIX_RE.sub("", mat.name)
+        if base_name in mat_to_style:
+            get_or_create_pyro_material(name=mat.name, style=mat_to_style[base_name], force_rebuild=True)
+        elif base_name == "PG_EmberGlow_Mat" or nt.nodes.get("PG_EmberRamp") is not None:
             get_or_create_ember_material(name=mat.name, force_rebuild=True)
 
 
@@ -185,6 +188,7 @@ FLAME_STYLES: Dict[str, Dict[str, Any]] = {
     },
     "HEAVY_SMOKE": {
         "mat_name": "PG_Pyro_HeavySmoke_Mat",
+        "pure_smoke": True,
         "noise_scale": 3.2,
         "noise_mix": 0.38,
         "flame_max": 1.0,
@@ -198,6 +202,7 @@ FLAME_STYLES: Dict[str, Dict[str, Any]] = {
     },
     "STEAM_WHITE": {
         "mat_name": "PG_Pyro_SteamWhite_Mat",
+        "pure_smoke": True,
         "noise_scale": 3.8,
         "noise_mix": 0.34,
         "flame_max": 1.0,
@@ -211,6 +216,7 @@ FLAME_STYLES: Dict[str, Dict[str, Any]] = {
     },
     "COOL_FOG": {
         "mat_name": "PG_Pyro_CoolFog_Mat",
+        "pure_smoke": True,
         "noise_scale": 2.8,
         "noise_mix": 0.30,
         "flame_max": 1.0,
@@ -224,6 +230,7 @@ FLAME_STYLES: Dict[str, Dict[str, Any]] = {
     },
     "SIGNAL_CRIMSON": {
         "mat_name": "PG_Pyro_SignalCrimson_Mat",
+        "pure_smoke": True,
         "noise_scale": 3.5,
         "noise_mix": 0.34,
         "flame_max": 1.0,
@@ -237,6 +244,7 @@ FLAME_STYLES: Dict[str, Dict[str, Any]] = {
     },
     "SIGNAL_TEAL": {
         "mat_name": "PG_Pyro_SignalTeal_Mat",
+        "pure_smoke": True,
         "noise_scale": 3.5,
         "noise_mix": 0.34,
         "flame_max": 1.0,
@@ -604,6 +612,8 @@ def get_or_create_fx_material(name: str, color: Tuple[float, float, float, float
     emit.inputs["Color"].default_value = color
     emit.inputs["Strength"].default_value = strength
     if alpha < 0.99:
+        if hasattr(mat, "surface_render_method"):
+            mat.surface_render_method = "BLENDED"
         trans = nt.nodes.new("ShaderNodeBsdfTransparent")
         trans.location = (0, -100)
         mix = nt.nodes.new("ShaderNodeMixShader")
@@ -933,7 +943,9 @@ def get_or_create_pyro_material(
     force_rebuild: bool = False,
 ) -> bpy.types.Material:
     """Create or return a realistic Smoke & Fire shader in the chosen spectral style."""
-    base_cfg = FLAME_STYLES.get(style, FLAME_STYLES["BLACKBODY"])
+    if style not in FLAME_STYLES:
+        style = "BLACKBODY"
+    base_cfg = FLAME_STYLES[style]
     cfg = {**base_cfg, **_RENDER_STYLE_OVERRIDES.get(style, {})}
     mat_name = name or cfg["mat_name"]
     mat = bpy.data.materials.get(mat_name)
@@ -954,12 +966,18 @@ def get_or_create_pyro_material(
         and mat.node_tree.nodes.get("PG_Anisotropy") is not None
         and mat.node_tree.nodes.get("PG_RestMix") is not None
         and mat.node_tree.nodes.get("PG_RenderParityV4") is not None
-        and (not is_premixed or mat.node_tree.nodes.get("PG_PremixedBlueMix") is not None)
+        and (
+            not is_premixed
+            or (
+                mat.node_tree.nodes.get("PG_PremixedBlueMix") is not None
+                and mat.node_tree.nodes.get("PG_PremixedBlueBase") is not None
+            )
+        )
     ):
         return mat
     if mat is None:
         mat = bpy.data.materials.new(name=mat_name)
-    _LAST_LOOKDEV_STATE.pop(mat.as_pointer(), None)
+    _LAST_LOOKDEV_STATE.pop(mat.name, None)
     global _LAST_TIME_KEY
     _LAST_TIME_KEY = None
     if getattr(mat, "node_tree", None) is None:
@@ -1209,15 +1227,20 @@ def get_or_create_pyro_material(
 
     sub_den = nt.nodes.new("ShaderNodeMath")
     sub_den.operation = "SUBTRACT"
-    sub_den.use_clamp = True
     sub_den.location = (-130, 200)
     nt.links.new(mul_den_soft.outputs["Value"], sub_den.inputs[0])
     nt.links.new(inv_sm.outputs["Value"], sub_den.inputs[1])
 
+    max_den = nt.nodes.new("ShaderNodeMath")
+    max_den.operation = "MAXIMUM"
+    max_den.location = (-85, 200)
+    max_den.inputs[1].default_value = 0.0
+    nt.links.new(sub_den.outputs["Value"], max_den.inputs[0])
+
     mul_den_detail = nt.nodes.new("ShaderNodeMath")
     mul_den_detail.operation = "MULTIPLY"
     mul_den_detail.location = (-40, 200)
-    nt.links.new(sub_den.outputs["Value"], mul_den_detail.inputs[0])
+    nt.links.new(max_den.outputs["Value"], mul_den_detail.inputs[0])
     nt.links.new(mr_noise.outputs["Result"], mul_den_detail.inputs[1])
 
     # Subtractive licking flame erosion + thermal hot-plume envelope matching viewport height & full outer tongues
@@ -1231,10 +1254,15 @@ def get_or_create_pyro_material(
 
     sub_flame = nt.nodes.new("ShaderNodeMath")
     sub_flame.operation = "SUBTRACT"
-    sub_flame.use_clamp = True
     sub_flame.location = (-110, -40)
     nt.links.new(vinfo.outputs["Flame"], sub_flame.inputs[0])
     nt.links.new(inv_fl.outputs["Value"], sub_flame.inputs[1])
+
+    max_fl = nt.nodes.new("ShaderNodeMath")
+    max_fl.operation = "MAXIMUM"
+    max_fl.location = (-68, -40)
+    max_fl.inputs[1].default_value = 0.0
+    nt.links.new(sub_flame.outputs["Value"], max_fl.inputs[0])
 
     noise_mix = float(cfg["noise_mix"])
     flame_mod = nt.nodes.new("ShaderNodeMath")
@@ -1247,7 +1275,7 @@ def get_or_create_pyro_material(
     mul_flame_core = nt.nodes.new("ShaderNodeMath")
     mul_flame_core.operation = "MULTIPLY"
     mul_flame_core.location = (-25, -40)
-    nt.links.new(sub_flame.outputs["Value"], mul_flame_core.inputs[0])
+    nt.links.new(max_fl.outputs["Value"], mul_flame_core.inputs[0])
     nt.links.new(flame_mod.outputs["Value"], mul_flame_core.inputs[1])
 
     final_flame_sock = mul_flame_core.outputs["Value"]
@@ -1267,7 +1295,7 @@ def get_or_create_pyro_material(
         den_gate.use_clamp = True
         den_gate.location = (-260, -80)
         den_gate.inputs[1].default_value = 1.35
-        nt.links.new(sub_den.outputs["Value"], den_gate.inputs[0])
+        nt.links.new(max_den.outputs["Value"], den_gate.inputs[0])
 
         hot_plume_base = nt.nodes.new("ShaderNodeMath")
         hot_plume_base.operation = "MULTIPLY"
@@ -1382,6 +1410,7 @@ def get_or_create_pyro_material(
     nt.links.new(ramp.outputs["Color"], mix_bb.inputs["A"])
     nt.links.new(bb_node.outputs["Color"], mix_bb.inputs["B"])
 
+    blue_fac_sock = None
     if is_premixed:
         # Only ultra-hot (>3000 K) stoichiometric gas jets show a subtle blue base; 2400-2750 K wood fires stay rich orange
         mr_blue_base = nt.nodes.new("ShaderNodeMapRange")
@@ -1395,15 +1424,26 @@ def get_or_create_pyro_material(
         mr_blue_base.inputs["To Max"].default_value = 0.28
         nt.links.new(vinfo.outputs["Temperature"], mr_blue_base.inputs["Value"])
 
+        val_blue_base = nt.nodes.new("ShaderNodeValue")
+        val_blue_base.name = "PG_PremixedBlueBase"
+        val_blue_base.location = (380, -840)
+        val_blue_base.outputs[0].default_value = 1.0
+
+        mul_blue_fac = nt.nodes.new("ShaderNodeMath")
+        mul_blue_fac.operation = "MULTIPLY"
+        mul_blue_fac.use_clamp = True
+        mul_blue_fac.location = (490, -760)
+        nt.links.new(mr_blue_base.outputs["Result"], mul_blue_fac.inputs[0])
+        nt.links.new(val_blue_base.outputs["Value"], mul_blue_fac.inputs[1])
+        blue_fac_sock = mul_blue_fac.outputs["Value"]
+
         mix_blue = nt.nodes.new("ShaderNodeMix")
         mix_blue.name = "PG_PremixedBlueMix"
         mix_blue.data_type = "RGBA"
         mix_blue.location = (590, -400)
         mix_blue.inputs["B"].default_value = (0.02, 0.24, 1.0, 1.0)
-        nt.links.new(mr_blue_base.outputs["Result"], mix_blue.inputs["Factor"])
+        nt.links.new(blue_fac_sock, mix_blue.inputs["Factor"])
         nt.links.new(mix_bb.outputs["Result"], mix_blue.inputs["A"])
-    else:
-        pass
 
     pow_flame = nt.nodes.new("ShaderNodeMath")
     pow_flame.operation = "POWER"
@@ -1435,14 +1475,14 @@ def get_or_create_pyro_material(
     nt.links.new(vein_gain.outputs["Value"], mul_emit_vein.inputs[1])
     flame_emit_sock = mul_emit_vein.outputs["Value"]
 
-    if is_premixed:
+    if is_premixed and blue_fac_sock is not None:
         # Mildly attenuate only ultra-hot blue root emission without dimming normal orange flames
         blue_dim = nt.nodes.new("ShaderNodeMath")
         blue_dim.operation = "MULTIPLY_ADD"
         blue_dim.location = (540, -760)
         blue_dim.inputs[1].default_value = -0.35
         blue_dim.inputs[2].default_value = 1.0
-        nt.links.new(mr_blue_base.outputs["Result"], blue_dim.inputs[0])
+        nt.links.new(blue_fac_sock, blue_dim.inputs[0])
 
         mul_blue_emit = nt.nodes.new("ShaderNodeMath")
         mul_blue_emit.operation = "MULTIPLY"
@@ -1451,7 +1491,7 @@ def get_or_create_pyro_material(
         nt.links.new(blue_dim.outputs["Value"], mul_blue_emit.inputs[1])
         flame_emit_sock = mul_blue_emit.outputs["Value"]
 
-    # Fire-to-Smoke warm orange underglow bounce on cool dense soot near flames (420..920 K)
+    # Fire-to-Smoke underglow bounce on cool dense soot near flames (420..920 K), tinted by active style
     ug_emit_sock = flame_emit_sock
     ug_col_target = mix_blue.outputs["Result"] if is_premixed else mix_bb.outputs["Result"]
     if not bool(cfg.get("pure_smoke", False)):
@@ -1496,20 +1536,39 @@ def get_or_create_pyro_material(
         ug_gain.inputs[1].default_value = 0.22
         nt.links.new(ug_t_d.outputs["Value"], ug_gain.inputs[0])
 
-        mix_ug_col = nt.nodes.new("ShaderNodeMix")
-        mix_ug_col.data_type = "RGBA"
-        mix_ug_col.location = (620, -460)
-        mix_ug_col.inputs["B"].default_value = (1.0, 0.24, 0.02, 1.0)
-        nt.links.new(ug_t_fl.outputs["Value"], mix_ug_col.inputs["Factor"])
-        nt.links.new(ug_col_target, mix_ug_col.inputs["A"])
-        nt.links.new(mix_ug_col.outputs["Result"], vol.inputs["Emission Color"])
-
         add_ug = nt.nodes.new("ShaderNodeMath")
         add_ug.operation = "ADD"
         add_ug.location = (620, -60)
         nt.links.new(flame_emit_sock, add_ug.inputs[0])
         nt.links.new(ug_gain.outputs["Value"], add_ug.inputs[1])
         ug_emit_sock = add_ug.outputs["Value"]
+
+        ug_denom = nt.nodes.new("ShaderNodeMath")
+        ug_denom.operation = "MAXIMUM"
+        ug_denom.location = (610, -560)
+        ug_denom.inputs[1].default_value = 1e-4
+        nt.links.new(add_ug.outputs["Value"], ug_denom.inputs[0])
+
+        ug_ratio = nt.nodes.new("ShaderNodeMath")
+        ug_ratio.operation = "DIVIDE"
+        ug_ratio.use_clamp = True
+        ug_ratio.location = (620, -500)
+        nt.links.new(ug_gain.outputs["Value"], ug_ratio.inputs[0])
+        nt.links.new(ug_denom.outputs["Value"], ug_ratio.inputs[1])
+
+        stops_ug = cfg.get("ramp_stops", ())
+        ug_tint = (
+            stops_ug[min(2, len(stops_ug) - 1)][1]
+            if stops_ug
+            else (1.0, 0.24, 0.02, 1.0)
+        )
+        mix_ug_col = nt.nodes.new("ShaderNodeMix")
+        mix_ug_col.data_type = "RGBA"
+        mix_ug_col.location = (620, -420)
+        mix_ug_col.inputs["B"].default_value = ug_tint
+        nt.links.new(ug_ratio.outputs["Value"], mix_ug_col.inputs["Factor"])
+        nt.links.new(ug_col_target, mix_ug_col.inputs["A"])
+        nt.links.new(mix_ug_col.outputs["Result"], vol.inputs["Emission Color"])
     else:
         nt.links.new(ug_col_target, vol.inputs["Emission Color"])
 
@@ -1614,27 +1673,38 @@ def update_pyro_lookdev(
     shadow_tint: Optional[Tuple[float, float, float]] = None,
     anisotropy: Optional[float] = None,
     pyro_detail_scale: Optional[float] = None,
+    blue_base: Optional[float] = None,
 ) -> None:
     """Update live Look-Dev parameters across pyro volume materials with dirty-state caching."""
+    sm_tint = tuple(round(float(v), 5) for v in smoke_tint[:3]) if smoke_tint is not None and len(smoke_tint) >= 3 else None
+    sh_tint = tuple(round(float(v), 5) for v in shadow_tint[:3]) if shadow_tint is not None and len(shadow_tint) >= 3 else None
     state_key = (
         round(float(fire_mult), 5),
         round(float(smoke_mult), 5),
         round(float(temp_shift), 5) if temp_shift is not None else None,
-        tuple(round(float(v), 5) for v in smoke_tint) if smoke_tint is not None else None,
+        sm_tint,
         round(float(blackbody_blend), 5) if blackbody_blend is not None else None,
-        tuple(round(float(v), 5) for v in shadow_tint) if shadow_tint is not None else None,
+        sh_tint,
         round(float(anisotropy), 5) if anisotropy is not None else None,
         round(float(pyro_detail_scale), 5) if pyro_detail_scale is not None else None,
+        round(float(blue_base), 5) if blue_base is not None else None,
     )
-    mats = [mat] if mat is not None else [m for m in bpy.data.materials if getattr(m, "name", "").startswith("PG_")]
+    if mat is not None:
+        mats = [mat]
+    else:
+        mats = [
+            m
+            for m in bpy.data.materials
+            if getattr(m, "node_tree", None) is not None and m.node_tree.nodes.get("PG_FireMult") is not None
+        ]
     for m in mats:
         nt = getattr(m, "node_tree", None)
         if nt is None:
             continue
-        mptr = m.as_pointer()
-        if _LAST_LOOKDEV_STATE.get(mptr) == state_key:
+        mname = getattr(m, "name", "")
+        if _LAST_LOOKDEV_STATE.get(mname) == state_key:
             continue
-        _LAST_LOOKDEV_STATE[mptr] = state_key
+        _LAST_LOOKDEV_STATE[mname] = state_key
         nf = nt.nodes.get("PG_FireMult")
         if nf is not None:
             nf.outputs[0].default_value = float(fire_mult)
@@ -1645,7 +1715,7 @@ def update_pyro_lookdev(
             nts = nt.nodes.get("PG_TempShift")
             if nts is not None:
                 nts.outputs[0].default_value = float(temp_shift)
-        if smoke_tint is not None:
+        if sm_tint is not None:
             ntc = nt.nodes.get("PG_SmokeTint")
             if ntc is not None:
                 ntc.outputs["Color"].default_value = (
@@ -1658,7 +1728,7 @@ def update_pyro_lookdev(
             nbb = nt.nodes.get("PG_BlackbodyBlend")
             if nbb is not None:
                 nbb.outputs[0].default_value = max(0.0, min(1.0, float(blackbody_blend)))
-        if shadow_tint is not None:
+        if sh_tint is not None:
             nsh = nt.nodes.get("PG_ShadowTint")
             if nsh is not None:
                 nsh.outputs["Color"].default_value = (
@@ -1670,26 +1740,29 @@ def update_pyro_lookdev(
         if anisotropy is not None:
             nan = nt.nodes.get("PG_Anisotropy")
             if nan is not None:
-                nan.outputs[0].default_value = max(-0.9, min(0.9, float(anisotropy)))
+                nan.outputs[0].default_value = max(-0.85, min(0.85, float(anisotropy)))
         if pyro_detail_scale is not None:
             nds = nt.nodes.get("PG_PyroDetailScale")
             if nds is not None:
                 nds.outputs[0].default_value = max(0.2, min(4.0, float(pyro_detail_scale)))
+        if blue_base is not None:
+            nbl = nt.nodes.get("PG_PremixedBlueBase")
+            if nbl is not None:
+                nbl.outputs[0].default_value = max(0.0, float(blue_base))
 
 
 def update_pyro_material_time(frame: float) -> None:
     """Advance upward-drifting micro-detail noise coordinates across pyro materials once per frame."""
     global _LAST_TIME_KEY
     f_round = round(float(frame), 4)
-    key = (f_round, len(bpy.data.materials))
+    pg_mats = [m for m in bpy.data.materials if getattr(m, "name", "").startswith("PG_")]
+    key = (f_round, tuple(m.name for m in pg_mats))
     if _LAST_TIME_KEY == key:
         return
     _LAST_TIME_KEY = key
     w_val = f_round * 0.028
     shift_z = -f_round * 0.032
-    for mat in bpy.data.materials:
-        if not getattr(mat, "name", "").startswith("PG_"):
-            continue
+    for mat in pg_mats:
         nt = getattr(mat, "node_tree", None)
         if nt is None:
             continue

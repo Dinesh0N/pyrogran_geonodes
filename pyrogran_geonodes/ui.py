@@ -22,12 +22,25 @@ def _find_target_solver_for_ui(context) -> Optional[sn.PyroSmokeFireSolverNode]:
                 for snode, _ in sn._iter_solver_nodes_in_tree(active.node_tree):
                     return snode
         if tree is not None:
+            for node in getattr(tree, "nodes", ()):
+                if not getattr(node, "select", False):
+                    continue
+                if node.bl_idname == "PyroSmokeFireSolverNode":
+                    return node
+                if node.bl_idname == "GeometryNodeGroup" and getattr(node, "node_tree", None) is not None:
+                    for snode, _ in sn._iter_solver_nodes_in_tree(node.node_tree):
+                        return snode
             for snode, _ in sn._iter_solver_nodes_in_tree(tree):
                 return snode
 
     obj = getattr(context, "active_object", None) or getattr(context, "object", None)
     if obj is not None:
-        for mod in getattr(obj, "modifiers", ()):
+        mods = getattr(obj, "modifiers", ())
+        act_mod = getattr(mods, "active", None)
+        if act_mod is not None and act_mod.type == "NODES" and act_mod.node_group is not None:
+            for snode, _ in sn._iter_solver_nodes_in_tree(act_mod.node_group):
+                return snode
+        for mod in mods:
             if mod.type == "NODES" and mod.node_group is not None:
                 for snode, _ in sn._iter_solver_nodes_in_tree(mod.node_group):
                     return snode
@@ -110,7 +123,10 @@ class NODE_PT_pyrogran_solver(bpy.types.Panel):
         layout.use_property_decorate = False
 
         active_node = getattr(context, "active_node", None)
-        if isinstance(active_node, pm._PyroModuleBase):
+        if (
+            isinstance(active_node, pm._PyroModuleBase)
+            and type(active_node).draw_sidebar is not pm._PyroModuleBase.draw_sidebar
+        ):
             box_m = layout.box()
             box_m.label(text=active_node.bl_label, icon=active_node.bl_icon)
             active_node.draw_sidebar(context, box_m)
@@ -198,6 +214,15 @@ def register_ui() -> None:
     for menu_name in ("NODE_MT_gn_simulation_base", "NODE_MT_gn_all_base"):
         menu_cls = getattr(bpy.types, menu_name, None)
         if menu_cls is not None and hasattr(menu_cls, "append"):
+            try:
+                while _draw_smoke_fire_add_menu in getattr(menu_cls, "_dyn_ui_initialize", lambda: ())():
+                    menu_cls.remove(_draw_smoke_fire_add_menu)
+            except Exception:
+                pass
+            try:
+                menu_cls.remove(_draw_smoke_fire_add_menu)
+            except Exception:
+                pass
             menu_cls.append(_draw_smoke_fire_add_menu)
 
 
@@ -205,9 +230,15 @@ def unregister_ui() -> None:
     for menu_name in ("NODE_MT_gn_simulation_base", "NODE_MT_gn_all_base"):
         menu_cls = getattr(bpy.types, menu_name, None)
         if menu_cls is not None and hasattr(menu_cls, "remove"):
-            try:
-                menu_cls.remove(_draw_smoke_fire_add_menu)
-            except Exception:
-                pass
+            for _ in range(16):
+                try:
+                    menu_cls.remove(_draw_smoke_fire_add_menu)
+                except ValueError:
+                    break
+                except Exception:
+                    break
     for cls in reversed(CLASSES):
-        bpy.utils.unregister_class(cls)
+        try:
+            bpy.utils.unregister_class(cls)
+        except Exception:
+            pass

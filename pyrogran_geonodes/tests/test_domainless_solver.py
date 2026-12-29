@@ -489,8 +489,7 @@ class TestDomainlessSimulation(unittest.TestCase):
                     self.assertAlmostEqual(r_light[3], linfo[3], places=3)
                     self.assertLess(float(np.max(np.abs(r_sub - expected_subs[f]))), 0.02)
 
-                cache._entries.clear()
-                cache._bytes = 0
+                cache.clear_ram()
                 for f, dims, bb, orig, _linfo in frames_data:
                     hit = cache.restore_domainless(uid, f, sig, allow_disk=True)
                     self.assertIsNotNone(hit)

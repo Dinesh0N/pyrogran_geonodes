@@ -186,7 +186,7 @@ INPUT_SOCKET_DESCRIPTIONS: Dict[str, str] = {
     "Enable Cache": "Stores simulated frames in RAM so timeline scrubbing and playback stay instant.",
     "Disk Cache": "Saves cached frames next to your .blend file so results reload without re-baking.",
     "Material": "Volumetric smoke and fire shader assigned to the output volume geometry.",
-    "Fire Mult": "Overrides fire emission brightness multiplier on linked upstream shader.",
+    "Fire Mult": "Multiplies fire emission brightness on the active pyro shader.",
     "Blackbody Blend": "Mixes physical Kelvin blackbody glow (0 = artistic palette, 1 = pure blackbody).",
     "Heat Tint": "Shifts flame warmth colder/crimson (-) or hotter white-gold (+).",
     "Pyro Detail Scale": "Scales fine procedural shader noise frequency across fire and smoke.",
@@ -214,7 +214,7 @@ INPUT_SOCKET_DESCRIPTIONS: Dict[str, str] = {
     "Enable Shockwave": "Enables an expanding ground shockwave ring synced to playback frames.",
     "Shockwave Radius": "Maximum outer radius (meters) reached by each expanding shockwave cycle.",
     "Shockwave Speed": "Expansion speed multiplier controlling how fast the ring sweeps outward.",
-    "Shockwave Center": "Local XYZ ground center point from which the shockwave ring expands.",
+    "Shockwave Center": "Local XYZ center point from which the shockwave ring expands.",
     "Shockwave Material": "Translucent glowing shader assigned to the shockwave ring.",
     "Flame Core Mesh": "Extracts an additive translucent mesh shell around hot flame contours.",
     "Flame Mesh Threshold": "Minimum Flame Grid density converted into the glowing Flame Core Shell mesh.",
@@ -231,7 +231,7 @@ INPUT_SOCKET_DESCRIPTIONS: Dict[str, str] = {
     "Smooth Width": "Voxel neighborhood width for OpenVDB Grid Mean smoothing.",
     "Smooth Iterations": "Number of smoothing passes applied to Density and Flame grids.",
     "Prune Threshold": "Voxels below this value are pruned away to optimize sparse OpenVDB data.",
-    "Points": "Input solver Sparks point cloud with `pg_vel` and `pg_temp` attributes.",
+    "Points": "Input solver Sparks point cloud with pg_vel and pg_temp attributes.",
 }
 
 
@@ -248,9 +248,9 @@ CONTEXT_INPUT_DESCRIPTIONS: Dict[Tuple[str, str], str] = {
 
 
 OUTPUT_SOCKET_DESCRIPTIONS: Dict[str, str] = {
-    "Volume": "Simulated OpenVDB volume with `density`, `flame`, and Kelvin `temperature` grids.",
+    "Volume": "Simulated OpenVDB volume with density, flame, and Kelvin temperature grids.",
     "Geometry": "Combined simulation geometry (volume, active FX, and optional base mesh).",
-    "Sparks": "Point cloud of fluid-advected embers with `pg_vel` velocity and `pg_temp` heat.",
+    "Sparks": "Point cloud of fluid-advected embers with pg_vel velocity and pg_temp heat.",
     "Density Grid": "Smoke density float field for native OpenVDB Grid nodes or downstream FX.",
     "Flame Grid": "Active flame float field for native OpenVDB polish or Flame Core Shell extraction.",
     "Temperature Grid": "Kelvin temperature float field driven by combustion and cooling.",
@@ -318,7 +318,7 @@ def get_socket_description(name: str, in_out: str, node_kind: Optional[str] = No
 
 
 def infer_node_kind_from_tree_name(tree_name: str) -> Optional[str]:
-    """Map an addon NodeTree name (handling `.001` duplicates) to its tooltip registry key."""
+    """Map an addon NodeTree name (handling .001 duplicates) to its tooltip registry key."""
     if not tree_name:
         return None
     for prefix, kind in _PREFIX_TO_KIND.items():
@@ -355,7 +355,7 @@ def apply_tree_tooltips(nt: "bpy.types.NodeTree", node_kind: Optional[str] = Non
 
 
 def sync_node_instance_socket_tooltips(node: "bpy.types.Node", node_kind: Optional[str] = None) -> None:
-    """Mirror interface socket descriptions onto live `node.inputs` and `node.outputs` sockets."""
+    """Mirror interface socket descriptions onto live node.inputs and node.outputs sockets."""
     if node is None:
         return
     nt = getattr(node, "node_tree", None)
@@ -367,15 +367,18 @@ def sync_node_instance_socket_tooltips(node: "bpy.types.Node", node_kind: Option
 
     iface = getattr(nt, "interface", None) if nt is not None else None
     if iface is not None:
+        in_by_id = {getattr(s, "identifier", ""): s for s in node.inputs}
+        out_by_id = {getattr(s, "identifier", ""): s for s in node.outputs}
         for item in iface.items_tree:
             if getattr(item, "item_type", "SOCKET") != "SOCKET":
                 continue
             in_out = getattr(item, "in_out", "INPUT")
-            sdesc = getattr(item, "description", "") or get_socket_description(item.name, in_out, kind)
+            sdesc = get_socket_description(item.name, in_out, kind) or getattr(item, "description", "")
             if not sdesc:
                 continue
+            by_id = in_by_id if in_out == "INPUT" else out_by_id
             coll = node.inputs if in_out == "INPUT" else node.outputs
-            live_sock = coll.get(item.name)
+            live_sock = by_id.get(getattr(item, "identifier", "")) or coll.get(item.name)
             if live_sock is not None and hasattr(live_sock, "description"):
                 live_sock.description = sdesc
         return
@@ -389,13 +392,15 @@ def sync_node_instance_socket_tooltips(node: "bpy.types.Node", node_kind: Option
 
 
 def sync_all_blend_tooltips() -> None:
-    """Refresh tooltips on all existing Pyro / Native FX node groups and node instances in `.blend`."""
+    """Refresh tooltips on all existing Pyro / Native FX node groups and node instances in .blend."""
     if bpy is None or getattr(bpy, "data", None) is None:
         return
+    synced_trees = set()
     for nt in bpy.data.node_groups:
         kind = infer_node_kind_from_tree_name(getattr(nt, "name", ""))
         if kind is not None:
             apply_tree_tooltips(nt, kind)
+            synced_trees.add(nt.as_pointer())
 
     for nt in bpy.data.node_groups:
         if getattr(nt, "bl_idname", "") != "GeometryNodeTree":
@@ -407,6 +412,7 @@ def sync_all_blend_tooltips() -> None:
             node_kind = bl_id if bl_id in NODE_DESCRIPTIONS else sub_kind
             if node_kind is None:
                 continue
-            if sub_nt is not None and sub_kind is None:
+            if sub_nt is not None and sub_nt.as_pointer() not in synced_trees:
                 apply_tree_tooltips(sub_nt, node_kind)
+                synced_trees.add(sub_nt.as_pointer())
             sync_node_instance_socket_tooltips(node, node_kind=node_kind)

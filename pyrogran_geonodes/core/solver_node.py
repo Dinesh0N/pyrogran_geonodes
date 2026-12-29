@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
+import logging
+import tempfile
 import uuid
 from dataclasses import dataclass
 from collections import OrderedDict
@@ -21,9 +24,10 @@ from . import shader_builder as sb
 from . import tooltips as tt
 from . import vdb_exporter as vx
 
+_LOG = logging.getLogger(__name__)
+
 _ENGINES: Dict[str, ns.VoxelSmokeFireEngine] = {}
 _LAST_CGT: Dict[str, Tuple[Any, ...]] = {}
-_LAST_STRIDE: Dict[str, Tuple[int, int]] = {}
 _LAST_PRT_CNT: Dict[str, int] = {}
 _LAST_GN_ACTIVE: Dict[str, bool] = {}
 _VALIDATED_INTERNAL_TREES: Dict[str, Tuple[int, int, int]] = {}
@@ -37,12 +41,37 @@ _MOTION_STATE: Dict[str, Dict[str, Any]] = {}
 _VOXEL_MASK_CACHE: "OrderedDict[Tuple[Any, ...], Tuple[np.ndarray, int]]" = OrderedDict()
 _CURVE_SAMPLE_CACHE: "OrderedDict[Tuple[Any, ...], Tuple[np.ndarray, bool, int, Tuple[Tuple[float, float, float], Tuple[float, float, float]]]]" = OrderedDict()
 _MASK_LAST_HASH: Dict[str, Tuple[int, int, int, int, int]] = {}
-_PREV_VERTS: Dict[Tuple[str, int], Tuple[int, np.ndarray, Tuple[float, ...]]] = {}
+_PREV_VERTS: Dict[Tuple[str, str], Tuple[int, np.ndarray, Tuple[float, ...]]] = {}
 _PRT_POS_SCRATCH = np.zeros((512, 3), dtype=np.float32)
 _PRT_VEL_SCRATCH = np.zeros((512, 3), dtype=np.float32)
 _PRT_TEMP_SCRATCH = np.zeros((512,), dtype=np.float32)
 _IN_PRESET_UPDATE: bool = False
-_BYPASS_CACHE_READ: bool = False
+_BYPASS_CACHE_UIDS: set[str] = set()
+
+
+def _stable_bytes_hash(data: Any) -> int:
+    """Process-stable 63-bit hash using blake2b (immune to PYTHONHASHSEED randomization)."""
+    h = hashlib.blake2b(digest_size=8)
+    if isinstance(data, (bytes, bytearray, memoryview)):
+        h.update(data)
+    else:
+        h.update(repr(data).encode("utf-8"))
+    return int.from_bytes(h.digest(), "little") & 0x7FFFFFFFFFFFFFFF
+
+
+def _get_compare_input(node: bpy.types.Node, slot_name: str, sock_type: str = "INT") -> Any:
+    """Resolve active socket on FunctionNodeCompare across Blender versions (A_INT/B_INT vs enabled)."""
+    for cand in node.inputs:
+        if getattr(cand, "enabled", True) and cand.name == slot_name and getattr(cand, "type", "") == sock_type:
+            return cand
+    ident = f"{slot_name}_{sock_type}"
+    for cand in node.inputs:
+        if getattr(cand, "identifier", "") == ident:
+            return cand
+    idx_fallback = (2 if slot_name == "A" else 3) if sock_type == "INT" else (0 if slot_name == "A" else 1)
+    if idx_fallback < len(node.inputs):
+        return node.inputs[idx_fallback]
+    return node.inputs[0 if slot_name == "A" else 1]
 
 _PRESET_BASE_SPECS_IGNORE = (
     "Emitter",
@@ -72,7 +101,7 @@ _SOLVER_INPUT_SPECS: Tuple[Tuple[str, str, Any, Optional[float], Optional[float]
     ("Turbulence", "NodeSocketFloat", 2.4, 0.0, 10.0),
     ("Fuel Rate", "NodeSocketFloat", 2.4, 0.0, 10.0),
     ("Burn Rate", "NodeSocketFloat", 1.6, 0.05, 10.0),
-    ("Flame Temp", "NodeSocketFloat", 2650.0, 500.0, 4000.0),
+    ("Flame Temp", "NodeSocketFloat", 2650.0, 200.0, 4000.0),
     ("Smoke Density", "NodeSocketFloat", 1.6, 0.0, 10.0),
     ("Dissipation", "NodeSocketFloat", 0.985, 0.80, 1.0),
     ("Cooling", "NodeSocketFloat", 0.89, 0.50, 1.0),
@@ -819,17 +848,19 @@ def _ensure_socket(
     node_kind: Optional[str] = None,
 ) -> Any:
     sock = _find_interface_socket(nt, name, in_out)
+    created = False
     if sock is None:
         kwargs: Dict[str, Any] = {"name": name, "in_out": in_out, "socket_type": socket_type}
         if parent is not None:
             kwargs["parent"] = parent
         sock = nt.interface.new_socket(**kwargs)
-    if default is not None and hasattr(sock, "default_value"):
-        sock.default_value = default
+        created = True
     if min_value is not None and hasattr(sock, "min_value"):
         sock.min_value = min_value
     if max_value is not None and hasattr(sock, "max_value"):
         sock.max_value = max_value
+    if created and default is not None and hasattr(sock, "default_value"):
+        sock.default_value = default
     desc = description if description is not None else tt.get_socket_description(name, in_out, node_kind)
     if desc and hasattr(sock, "description"):
         sock.description = desc
@@ -866,6 +897,17 @@ _TYPE_TO_STORE = {
 }
 
 
+def _assign_unique_mesh_name(new_mesh: bpy.types.Mesh, target_name: str) -> None:
+    """Rename any colliding stale mesh before claiming target_name to avoid .001 leak loops."""
+    coll = bpy.data.meshes.get(target_name)
+    if coll is not None and coll != new_mesh:
+        if coll.users == 0:
+            bpy.data.meshes.remove(coll)
+        else:
+            coll.name = f"{target_name}_stale_{uuid.uuid4().hex[:6]}"
+    new_mesh.name = target_name
+
+
 def _get_or_create_pooled_buffer(
     uid: str,
     mesh_prefix: str,
@@ -878,26 +920,36 @@ def _get_or_create_pooled_buffer(
     obj_name = f"{obj_prefix}{uid}"
     req = max(1, int(req_verts))
 
-    mesh = bpy.data.meshes.get(mesh_name)
     buf_obj = bpy.data.objects.get(obj_name)
+    mesh = (
+        buf_obj.data
+        if (buf_obj is not None and buf_obj.type == "MESH" and isinstance(buf_obj.data, bpy.types.Mesh))
+        else bpy.data.meshes.get(mesh_name)
+    )
     cur_verts = len(mesh.vertices) if mesh is not None else 0
     need_alloc = mesh is None or cur_verts < req or (cur_verts > max(262144, req * 12))
     if need_alloc:
-        cap = max(8192, (((req * 3) // 2 + 4095) & ~4095))
-        old_mesh = buf_obj.data if (buf_obj is not None and isinstance(buf_obj.data, bpy.types.Mesh)) else mesh
+        # Use tighter 1.15x headroom above 1M verts to curb memory spikes
+        if req >= 1_000_000:
+            cap = ((int(req * 1.15) + 4095) & ~4095)
+        else:
+            cap = max(8192, (((req * 3) // 2 + 4095) & ~4095))
+        old_mesh = mesh
         new_mesh = bpy.data.meshes.new(name=f"{mesh_prefix}tmp_{uid}")
         new_mesh.vertices.add(cap)
         if buf_obj is not None and buf_obj.type == "MESH":
             buf_obj.data = new_mesh
         if old_mesh is not None and old_mesh != new_mesh and old_mesh.users == 0:
             bpy.data.meshes.remove(old_mesh)
-        new_mesh.name = mesh_name
+        _assign_unique_mesh_name(new_mesh, mesh_name)
         mesh = new_mesh
         cur_verts = cap
         if mesh_prefix == ".PG_SF_RestM_":
             _REST_ZEROED[uid] = False
 
     if buf_obj is None or buf_obj.type != "MESH":
+        if buf_obj is not None and buf_obj.type != "MESH":
+            buf_obj.name = f"{obj_name}_stale_{uuid.uuid4().hex[:6]}"
         buf_obj = bpy.data.objects.new(name=obj_name, object_data=mesh)
     elif buf_obj.data != mesh:
         old_data = buf_obj.data
@@ -933,10 +985,14 @@ def _get_or_create_meta_buffer(uid: str) -> Tuple[bpy.types.Object, bpy.types.Me
     """Return a fixed 5-vertex control Mesh + Object passing bounds/res/shift/viewport-switch without mutating sockets."""
     mesh_name = f".PG_SF_MetaM_{uid}"
     obj_name = f".PG_SF_MetaO_{uid}"
-    mesh = bpy.data.meshes.get(mesh_name)
     meta_obj = bpy.data.objects.get(obj_name)
+    mesh = (
+        meta_obj.data
+        if (meta_obj is not None and meta_obj.type == "MESH" and isinstance(meta_obj.data, bpy.types.Mesh))
+        else bpy.data.meshes.get(mesh_name)
+    )
     if mesh is None or len(mesh.vertices) != 5:
-        old_mesh = meta_obj.data if (meta_obj is not None and isinstance(meta_obj.data, bpy.types.Mesh)) else mesh
+        old_mesh = mesh
         new_mesh = bpy.data.meshes.new(name=f".PG_SF_MetaM_tmp_{uid}")
         new_mesh.vertices.add(5)
         init_arr = np.array(
@@ -948,10 +1004,12 @@ def _get_or_create_meta_buffer(uid: str) -> Tuple[bpy.types.Object, bpy.types.Me
             meta_obj.data = new_mesh
         if old_mesh is not None and old_mesh != new_mesh and old_mesh.users == 0:
             bpy.data.meshes.remove(old_mesh)
-        new_mesh.name = mesh_name
+        _assign_unique_mesh_name(new_mesh, mesh_name)
         mesh = new_mesh
 
     if meta_obj is None or meta_obj.type != "MESH":
+        if meta_obj is not None and meta_obj.type != "MESH":
+            meta_obj.name = f"{obj_name}_stale_{uuid.uuid4().hex[:6]}"
         meta_obj = bpy.data.objects.new(name=obj_name, object_data=mesh)
     elif meta_obj.data != mesh:
         old_data = meta_obj.data
@@ -974,20 +1032,26 @@ def _get_or_create_particle_buffer(uid: str, max_pts: int = 512) -> Tuple[bpy.ty
     mesh_name = f".PG_SF_PrtM_{uid}"
     obj_name = f".PG_SF_PrtO_{uid}"
 
-    mesh = bpy.data.meshes.get(mesh_name)
     prt_obj = bpy.data.objects.get(obj_name)
+    mesh = (
+        prt_obj.data
+        if (prt_obj is not None and prt_obj.type == "MESH" and isinstance(prt_obj.data, bpy.types.Mesh))
+        else bpy.data.meshes.get(mesh_name)
+    )
     if mesh is None or len(mesh.vertices) != max_pts:
-        old_mesh = prt_obj.data if (prt_obj is not None and isinstance(prt_obj.data, bpy.types.Mesh)) else mesh
+        old_mesh = mesh
         new_mesh = bpy.data.meshes.new(name=f".PG_SF_PrtM_tmp_{uid}")
         new_mesh.vertices.add(max_pts)
         if prt_obj is not None and prt_obj.type == "MESH":
             prt_obj.data = new_mesh
         if old_mesh is not None and old_mesh != new_mesh and old_mesh.users == 0:
             bpy.data.meshes.remove(old_mesh)
-        new_mesh.name = mesh_name
+        _assign_unique_mesh_name(new_mesh, mesh_name)
         mesh = new_mesh
 
     if prt_obj is None or prt_obj.type != "MESH":
+        if prt_obj is not None and prt_obj.type != "MESH":
+            prt_obj.name = f"{obj_name}_stale_{uuid.uuid4().hex[:6]}"
         prt_obj = bpy.data.objects.new(name=obj_name, object_data=mesh)
     elif prt_obj.data != mesh:
         old_data = prt_obj.data
@@ -1230,7 +1294,13 @@ def _ensure_internal_tree(node: "PyroSmokeFireSolverNode") -> bpy.types.NodeTree
         sub.links.new(f2g.outputs["flame"], sw_vp_flame.inputs["True"])
         sub.links.new(sw_vp_flame.outputs["Output"], s_out.inputs["Flame Grid"])
 
-        sub.links.new(f2g.outputs["temperature"], s_out.inputs["Temperature Grid"])
+        sw_vp_tmp = sub.nodes.new("GeometryNodeSwitch")
+        sw_vp_tmp.name = "PG_ViewportTempGridSwitch"
+        sw_vp_tmp.input_type = "FLOAT"
+        sw_vp_tmp.location = (360, 220)
+        sub.links.new(cmp_vp.outputs["Result"], sw_vp_tmp.inputs["Switch"])
+        sub.links.new(f2g.outputs["temperature"], sw_vp_tmp.inputs["True"])
+        sub.links.new(sw_vp_tmp.outputs["Output"], s_out.inputs["Temperature Grid"])
 
         prev_vol_sock = None
         for row_idx, gname in enumerate(("density", "flame", "temperature")):
@@ -1272,7 +1342,20 @@ def _ensure_internal_tree(node: "PyroSmokeFireSolverNode") -> bpy.types.NodeTree
         f2g_rest.grid_items.new("VECTOR", "rest")
         sub.links.new(cgt.outputs["Topology"], f2g_rest.inputs["Topology"])
         sub.links.new(rest_sample.outputs["Value"], f2g_rest.inputs["rest"])
-        sub.links.new(f2g_rest.outputs["rest"], s_out.inputs["Rest Grid"])
+
+        rest_en = sub.nodes.new("FunctionNodeBooleanMath")
+        rest_en.operation = "AND"
+        rest_en.location = (280, 560)
+        sub.links.new(cmp_vp.outputs["Result"], rest_en.inputs[0])
+        sub.links.new(s_in.outputs["Dual-Rest Flow"], rest_en.inputs[1])
+
+        sw_vp_rest = sub.nodes.new("GeometryNodeSwitch")
+        sw_vp_rest.name = "PG_ViewportRestGridSwitch"
+        sw_vp_rest.input_type = "VECTOR"
+        sw_vp_rest.location = (420, 560)
+        sub.links.new(rest_en.outputs["Boolean"], sw_vp_rest.inputs["Switch"])
+        sub.links.new(f2g_rest.outputs["rest"], sw_vp_rest.inputs["True"])
+        sub.links.new(sw_vp_rest.outputs["Output"], s_out.inputs["Rest Grid"])
 
         rest_sng = sub.nodes.new("GeometryNodeStoreNamedGrid")
         rest_sng.name = "PG_RestSNG"
@@ -1333,7 +1416,9 @@ def _ensure_internal_tree(node: "PyroSmokeFireSolverNode") -> bpy.types.NodeTree
                 val_sock = ds_u.outputs["Instance Count"]
                 dt_u = "INT"
             else:
-                dt_u = _TYPE_TO_STORE[stype]
+                dt_u = _TYPE_TO_STORE.get(stype)
+                if dt_u is None:
+                    continue
 
             st_u = sub.nodes.new("GeometryNodeStoreNamedAttribute")
             if first_usage_node:
@@ -1370,8 +1455,10 @@ def _ensure_internal_tree(node: "PyroSmokeFireSolverNode") -> bpy.types.NodeTree
         p_cmp.data_type = "INT"
         p_cmp.operation = "LESS_THAN"
         p_cmp.location = (1060, -640)
-        p_cmp.inputs[1].default_value = 0
-        sub.links.new(p_idx.outputs["Index"], p_cmp.inputs[0])
+        cmp_a = _get_compare_input(p_cmp, "A", "INT")
+        cmp_b = _get_compare_input(p_cmp, "B", "INT")
+        cmp_b.default_value = 0
+        sub.links.new(p_idx.outputs["Index"], cmp_a)
 
         p_sep = sub.nodes.new("GeometryNodeSeparateGeometry")
         p_sep.domain = "POINT"
@@ -1490,20 +1577,52 @@ def _resolve_socket_value(
     top_tree: Optional[bpy.types.NodeTree],
     iface_map: Optional[Dict[str, str]] = None,
     link_maps: Optional[Dict[int, Dict[int, List[Any]]]] = None,
+    _depth: int = 0,
+    _visited: Optional[set[int]] = None,
 ) -> Any:
+    if _depth > 24:
+        return None
     sock = node.inputs.get(sock_name)
     if sock is None:
         return None
     if not sock.is_linked:
         return getattr(sock, "default_value", None)
 
+    sptr = sock.as_pointer()
+    if _visited is None:
+        _visited = {sptr}
+    elif sptr in _visited:
+        return getattr(sock, "default_value", None)
+    else:
+        _visited.add(sptr)
+
     lmap = _get_tree_link_map(getattr(node, "id_data", None), link_maps)
-    links = lmap.get(sock.as_pointer()) if lmap is not None else sock.links
+    links = lmap.get(sptr) if lmap is not None else sock.links
     if not links:
         return getattr(sock, "default_value", None)
-    link = links[0]
+    link = None
+    for cand in links:
+        if not getattr(cand, "is_muted", False) and getattr(cand, "is_valid", True):
+            link = cand
+            break
+    if link is None:
+        return getattr(sock, "default_value", None)
     from_node = link.from_node
     from_sock = link.from_socket
+
+    if from_node.bl_idname == "NodeReroute":
+        in_name = from_node.inputs[0].name if len(from_node.inputs) > 0 else "Input"
+        return _resolve_socket_value(
+            from_node,
+            in_name,
+            wrapper_stack,
+            mod,
+            top_tree,
+            iface_map=iface_map,
+            link_maps=link_maps,
+            _depth=_depth + 1,
+            _visited=_visited,
+        )
 
     if from_node.bl_idname == "NodeGroupInput":
         outer_name = from_sock.name
@@ -1517,6 +1636,8 @@ def _resolve_socket_value(
                 top_tree,
                 iface_map=iface_map,
                 link_maps=link_maps,
+                _depth=_depth + 1,
+                _visited=_visited,
             )
         fallback = getattr(sock, "default_value", None)
         return _read_mod_input(mod, top_tree, outer_name, fallback, iface_map=iface_map)
@@ -1528,10 +1649,38 @@ def _resolve_socket_value(
         return from_node.vector
     if from_node.bl_idname == "FunctionNodeInputInt" and hasattr(from_node, "integer"):
         return from_node.integer
-    if from_node.bl_idname == "GeometryNodeObjectInfo":
+    if from_node.bl_idname == "FunctionNodeInputBool" and hasattr(from_node, "boolean"):
+        return from_node.boolean
+    if from_node.bl_idname == "GeometryNodeSelfObject" and getattr(sock, "type", "") == "OBJECT":
+        return getattr(mod, "id_data", None) if mod is not None else None
+    if from_node.bl_idname == "GeometryNodeObjectInfo" and getattr(sock, "type", "") == "OBJECT":
         return from_node.inputs["Object"].default_value
+    if from_node.bl_idname == "GeometryNodeCollectionInfo" and getattr(sock, "type", "") == "COLLECTION":
+        return from_node.inputs["Collection"].default_value
 
     return getattr(sock, "default_value", None)
+
+
+def _resolve_world_matrix(obj: bpy.types.Object) -> Matrix:
+    mw = obj.matrix_world
+    if obj.parent is None and mw == Matrix.Identity(4):
+        rmode = getattr(obj, "rotation_mode", "XYZ")
+        has_rot = False
+        if rmode == "QUATERNION":
+            q = getattr(obj, "rotation_quaternion", (1.0, 0.0, 0.0, 0.0))
+            has_rot = abs(float(q[0]) - 1.0) > 1e-6 or max(abs(float(q[i])) for i in (1, 2, 3)) > 1e-6
+        elif rmode == "AXIS_ANGLE":
+            aa = getattr(obj, "rotation_axis_angle", (0.0, 0.0, 1.0, 0.0))
+            has_rot = abs(float(aa[0])) > 1e-6
+        else:
+            has_rot = max(abs(a) for a in obj.rotation_euler) > 1e-6
+        if (
+            obj.location.length > 1e-6
+            or (obj.scale - Vector((1.0, 1.0, 1.0))).length > 1e-6
+            or has_rot
+        ):
+            mw = obj.matrix_basis
+    return mw
 
 
 def _object_world_bbox(
@@ -1540,15 +1689,7 @@ def _object_world_bbox(
 ) -> Optional[Tuple[Tuple[float, float, float], Tuple[float, float, float]]]:
     if obj is None:
         return None
-    mw = obj.matrix_world
-    # Fallback to matrix_basis if load_post runs before depsgraph computes initial matrix_world
-    if obj.parent is None and mw == Matrix.Identity(4):
-        if (
-            obj.location.length > 1e-6
-            or (obj.scale - Vector((1.0, 1.0, 1.0))).length > 1e-6
-            or max(abs(a) for a in obj.rotation_euler) > 1e-6
-        ):
-            mw = obj.matrix_basis
+    mw = _resolve_world_matrix(obj)
     # Read un-evaluated base mesh vertices when MESH so Volume modifier output doesn't overwrite emitter bounds
     data = getattr(obj, "data", None)
     verts = getattr(data, "vertices", None) if getattr(obj, "type", "") == "MESH" else None
@@ -1610,22 +1751,26 @@ def _detect_collider_shape(obj: Optional[bpy.types.Object]) -> int:
     return 0  # sphere/ellipsoid collider
 
 
+def _obj_key(obj: bpy.types.Object) -> str:
+    return getattr(obj, "name_full", "") or getattr(obj, "name", "")
+
+
 def _collect_mesh_objects(
     single_obj: Optional[bpy.types.Object],
     collection_val: Optional[bpy.types.Collection] = None,
 ) -> Tuple[bpy.types.Object, ...]:
-    seen = set()
+    seen: set[str] = set()
     out: List[bpy.types.Object] = []
     if single_obj is not None and getattr(single_obj, "type", "") == "MESH":
-        p = single_obj.as_pointer()
-        seen.add(p)
+        k = _obj_key(single_obj)
+        seen.add(k)
         out.append(single_obj)
     if isinstance(collection_val, bpy.types.Collection):
         for o in collection_val.all_objects:
             if getattr(o, "type", "") == "MESH":
-                p = o.as_pointer()
-                if p not in seen:
-                    seen.add(p)
+                k = _obj_key(o)
+                if k not in seen:
+                    seen.add(k)
                     out.append(o)
     return tuple(out)
 
@@ -1650,18 +1795,6 @@ def _merged_objects_world_bbox(
     return ((mn[0], mn[1], mn[2]), (mx[0], mx[1], mx[2])) if valid else None
 
 
-def _resolve_world_matrix(obj: bpy.types.Object) -> Matrix:
-    mw = obj.matrix_world
-    if obj.parent is None and mw == Matrix.Identity(4):
-        if (
-            obj.location.length > 1e-6
-            or (obj.scale - Vector((1.0, 1.0, 1.0))).length > 1e-6
-            or max(abs(a) for a in obj.rotation_euler) > 1e-6
-        ):
-            mw = obj.matrix_basis
-    return mw
-
-
 def _voxelize_objects_and_vel(
     objs: Tuple[bpy.types.Object, ...],
     nx: int,
@@ -1676,6 +1809,8 @@ def _voxelize_objects_and_vel(
     need_vel: bool = False,
 ) -> Optional[Tuple[np.ndarray, int, Optional[Tuple[np.ndarray, np.ndarray, np.ndarray, int]]]]:
     """Voxelize one or more Blender MESH objects into uint8 mask + optional per-face vertex velocity grids."""
+    import bisect
+
     if not objs:
         return None
     dom_key = tuple(round(float(v), 4) for v in dom_min)
@@ -1687,8 +1822,12 @@ def _voxelize_objects_and_vel(
             continue
         mw = _resolve_world_matrix(obj)
         mw_key = tuple(round(float(v), 4) for row in mw for v in row)
-        sig_parts.append((obj.as_pointer(), len(data.vertices), len(data.polygons), mw_key))
-        valid_objs.append((obj, data, mw, mw_key))
+        n_verts = len(data.vertices)
+        co = np.empty(n_verts * 3, dtype=np.float32)
+        data.vertices.foreach_get("co", co)
+        v_sig = _stable_bytes_hash(memoryview(co))
+        sig_parts.append((_obj_key(obj), n_verts, len(data.edges), len(data.polygons), v_sig, mw_key))
+        valid_objs.append((obj, data, mw, mw_key, co))
     if not valid_objs:
         return None
 
@@ -1699,14 +1838,14 @@ def _voxelize_objects_and_vel(
             _VOXEL_MASK_CACHE.move_to_end(cache_key)
             return hit[0], hit[1], None
         all_static = True
-        for obj, _d, _mw, mw_k in valid_objs:
-            pe = _PREV_VERTS.get((uid, obj.as_pointer()))
+        for obj, _d, _mw, mw_k, _co in valid_objs:
+            pe = _PREV_VERTS.get((uid, _obj_key(obj)))
             if pe is None or pe[2] != mw_k:
                 all_static = False
                 break
         if all_static:
-            for obj, _d, _mw, mw_k in valid_objs:
-                pkey = (uid, obj.as_pointer())
+            for obj, _d, _mw, mw_k, _co in valid_objs:
+                pkey = (uid, _obj_key(obj))
                 pe = _PREV_VERTS[pkey]
                 _PREV_VERTS[pkey] = (frame_cur, pe[1], mw_k)
             _VOXEL_MASK_CACHE.move_to_end(cache_key)
@@ -1716,16 +1855,18 @@ def _voxelize_objects_and_vel(
     svx = np.zeros((nx, ny, nz), dtype=np.float32) if need_vel else None
     svy = np.zeros((nx, ny, nz), dtype=np.float32) if need_vel else None
     svz = np.zeros((nx, ny, nz), dtype=np.float32) if need_vel else None
+    best_dist = np.full((nx, ny, nz), 1e30, dtype=np.float32) if need_vel else None
     has_any_vel = False
     inv_dt = 1.0 / max(1e-3, dt)
     ox, oy, oz = dom_min
-    ray_dir = Vector((0.2931, 0.5717, 0.7669)).normalized()
+    up_dir = Vector((0.0, 0.0, 1.0))
+    ray_eps = max(1e-5, dx * 1e-3)
+    xy_jit_x = 1.37e-4 * dx
+    xy_jit_y = 2.71e-4 * dx
     shell_tol = dx * (0.85 if is_collider else 1.25)
 
-    for obj, data, mw, mw_k in valid_objs:
+    for obj, data, mw, mw_k, co in valid_objs:
         n_verts = len(data.vertices)
-        co = np.empty(n_verts * 3, dtype=np.float32)
-        data.vertices.foreach_get("co", co)
         pts_local = co.reshape(-1, 3)
         pts_h = np.ones((n_verts, 4), dtype=np.float32)
         pts_h[:, :3] = pts_local
@@ -1733,7 +1874,7 @@ def _voxelize_objects_and_vel(
 
         vert_vel: Optional[np.ndarray] = None
         if need_vel and uid:
-            pkey = (uid, obj.as_pointer())
+            pkey = (uid, _obj_key(obj))
             prev_entry = _PREV_VERTS.get(pkey)
             if prev_entry is not None and prev_entry[0] == frame_cur - 1 and prev_entry[1].shape == pts_w.shape:
                 dv = (pts_w - prev_entry[1]) * inv_dt
@@ -1754,45 +1895,62 @@ def _voxelize_objects_and_vel(
         if ix0 >= ix1 or iy0 >= iy1 or iz0 >= iz1:
             continue
 
-        verts_list = [tuple(map(float, row)) for row in pts_w]
+        verts_list = pts_w.tolist()
         polys_list = [tuple(p.vertices) for p in data.polygons]
+        face_vels: Optional[List[Tuple[float, float, float]]] = None
+        if vert_vel is not None:
+            face_vels = []
+            for v_ids in polys_list:
+                if v_ids:
+                    fv = vert_vel[list(v_ids)].mean(axis=0)
+                    face_vels.append((float(fv[0]), float(fv[1]), float(fv[2])))
+                else:
+                    face_vels.append((0.0, 0.0, 0.0))
+
         bvh = BVHTree.FromPolygons(verts_list, polys_list)
+        z_start = float(w_min[2]) - max(dx, 0.1)
+        z_max_ray = float(w_max[2]) + max(dx, 0.1)
 
         for x in range(ix0, ix1):
             wx = ox + (x + 0.5) * dx
             for y in range(iy0, iy1):
                 wy = oy + (y + 0.5) * dx
+                # Column ray-marching along +Z collects all intersections once per (x, y) column
+                z_hits: List[float] = []
+                cur = Vector((wx + xy_jit_x, wy + xy_jit_y, z_start))
+                for _ in range(256):
+                    rem = z_max_ray - cur.z
+                    if rem <= 0.0:
+                        break
+                    rloc, _rn, _ri, _rd = bvh.ray_cast(cur, up_dir, rem)
+                    if rloc is None:
+                        break
+                    z_hits.append(float(rloc.z))
+                    cur = Vector((cur.x, cur.y, float(rloc.z) + ray_eps))
+
                 for z in range(iz0, iz1):
-                    pt = Vector((wx, wy, oz + (z + 0.5) * dx))
-                    loc, _norm, fidx, dist = bvh.find_nearest(pt)
-                    if loc is None:
-                        continue
-                    if dist <= shell_tol:
+                    wz = oz + (z + 0.5) * dx
+                    pt = Vector((wx, wy, wz))
+                    loc, _norm, fidx, dist = bvh.find_nearest(pt, shell_tol)
+                    if loc is not None and dist <= shell_tol:
                         if is_collider:
                             mask[x, y, z] = 1
                         else:
                             w = int(255.0 * max(0.30, min(1.0, 1.15 - dist / shell_tol)))
                             if w > int(mask[x, y, z]):
                                 mask[x, y, z] = w
-                        if vert_vel is not None and fidx is not None and 0 <= fidx < len(polys_list):
-                            v_ids = polys_list[fidx]
-                            fv = vert_vel[list(v_ids)].mean(axis=0)
-                            svx[x, y, z] = float(fv[0])  # type: ignore[index]
-                            svy[x, y, z] = float(fv[1])  # type: ignore[index]
-                            svz[x, y, z] = float(fv[2])  # type: ignore[index]
+                        if face_vels is not None and best_dist is not None and fidx is not None and 0 <= fidx < len(face_vels):
+                            if dist < float(best_dist[x, y, z]):
+                                best_dist[x, y, z] = float(dist)
+                                fx, fy, fz = face_vels[fidx]
+                                svx[x, y, z] = fx  # type: ignore[index]
+                                svy[x, y, z] = fy  # type: ignore[index]
+                                svz[x, y, z] = fz  # type: ignore[index]
                         continue
-                    hits = 0
-                    cur = pt
-                    for _ in range(16):
-                        rloc, _rn, _ri, _rd = bvh.ray_cast(cur, ray_dir)
-                        if rloc is None:
-                            break
-                        hits += 1
-                        cur = rloc + ray_dir * (dx * 0.05)
-                    if (hits & 1) == 1:
+                    if z_hits and (bisect.bisect_right(z_hits, wz) & 1) == 1:
                         mask[x, y, z] = 1 if is_collider else 255
 
-    mhash = hash(mask.tobytes())
+    mhash = _stable_bytes_hash(memoryview(mask))
     _VOXEL_MASK_CACHE[cache_key] = (mask, mhash)
     while len(_VOXEL_MASK_CACHE) > 24:
         _VOXEL_MASK_CACHE.popitem(last=False)
@@ -1801,7 +1959,7 @@ def _voxelize_objects_and_vel(
 
     vel_pack: Optional[Tuple[np.ndarray, np.ndarray, np.ndarray, int]] = None
     if has_any_vel and svx is not None and svy is not None and svz is not None:
-        vhash = hash((mhash, frame_cur, round(float(svx.sum() + svy.sum() + svz.sum()), 3)))
+        vhash = _stable_bytes_hash((mhash, frame_cur, round(float(svx.sum() + svy.sum() + svz.sum()), 3)))
         vel_pack = (svx, svy, svz, vhash)
     return mask, mhash, vel_pack
 
@@ -1830,15 +1988,15 @@ def _build_burnable_shell_mask(
         out[shell] = 255
         if emit_mask is not None:
             out = np.maximum(out, emit_mask)
-        return out, hash(out.tobytes())
+        return out, _stable_bytes_hash(memoryview(out))
     if emit_mask is not None:
-        return emit_mask, hash(emit_mask.tobytes())
+        return emit_mask, _stable_bytes_hash(memoryview(emit_mask))
     return None
 
 
 def _sample_curve_guide(
     curve_obj: Optional[bpy.types.Object],
-    tube_radius: float,
+    tube_radius: float = 0.42,
 ) -> Optional[Tuple[np.ndarray, bool, int, Tuple[Tuple[float, float, float], Tuple[float, float, float]]]]:
     """Extract uniformly arc-length-resampled world (N, 6) [pos, unit_tangent] polyline from any Blender Curve."""
     if curve_obj is None or getattr(curve_obj, "type", "") != "CURVE":
@@ -1848,15 +2006,7 @@ def _sample_curve_guide(
     if not splines or len(splines) == 0:
         return None
 
-    mw = curve_obj.matrix_world
-    if curve_obj.parent is None and mw == Matrix.Identity(4):
-        if (
-            curve_obj.location.length > 1e-6
-            or (curve_obj.scale - Vector((1.0, 1.0, 1.0))).length > 1e-6
-            or max(abs(a) for a in curve_obj.rotation_euler) > 1e-6
-        ):
-            mw = curve_obj.matrix_basis
-
+    mw = _resolve_world_matrix(curve_obj)
     sp = splines[0]
     cyclic = bool(getattr(sp, "use_cyclic_u", False))
     mw_key = tuple(round(float(v), 4) for row in mw for v in row)
@@ -1870,9 +2020,13 @@ def _sample_curve_guide(
             for bp in sp.bezier_points
         )
     else:
-        geom_sig = tuple(tuple(round(float(v), 4) for v in pt.co) for pt in sp.points)
+        geom_sig = (
+            int(getattr(sp, "order_u", 0)),
+            int(getattr(sp, "resolution_u", 0)),
+            tuple(tuple(round(float(v), 4) for v in pt.co) for pt in sp.points),
+        )
 
-    cache_key = (curve_obj.as_pointer(), sp.type, cyclic, geom_sig, mw_key, round(float(tube_radius), 4))
+    cache_key = (_obj_key(curve_obj), sp.type, cyclic, geom_sig, mw_key)
     hit = _CURVE_SAMPLE_CACHE.get(cache_key)
     if hit is not None:
         _CURVE_SAMPLE_CACHE.move_to_end(cache_key)
@@ -1893,16 +2047,21 @@ def _sample_curve_guide(
                 raw_pts.extend(seg_pts)
     elif sp.type == "POLY":
         raw_pts = [Vector(pt.co[:3]) for pt in sp.points]
+        if cyclic and len(raw_pts) >= 2:
+            raw_pts.append(raw_pts[0].copy())
     else:
         if getattr(data, "bevel_depth", 0.0) == 0.0 and getattr(data, "extrude", 0.0) == 0.0:
             tmp_m = curve_obj.to_mesh()
-            try:
-                if len(tmp_m.vertices) >= 2:
-                    raw_pts = [Vector(v.co) for v in tmp_m.vertices]
-            finally:
-                curve_obj.to_mesh_clear()
+            if tmp_m is not None:
+                try:
+                    if len(tmp_m.vertices) >= 2:
+                        raw_pts = [Vector(v.co) for v in tmp_m.vertices]
+                finally:
+                    curve_obj.to_mesh_clear()
         if len(raw_pts) < 2:
             raw_pts = [Vector(pt.co[:3]) for pt in sp.points]
+            if cyclic and len(raw_pts) >= 2:
+                raw_pts.append(raw_pts[0].copy())
 
     if len(raw_pts) < 2:
         return None
@@ -1935,7 +2094,8 @@ def _sample_curve_guide(
     packed = np.ascontiguousarray(np.hstack((rpts, tans)), dtype=np.float32)
     mn = tuple(float(v) for v in pts_w.min(axis=0))
     mx = tuple(float(v) for v in pts_w.max(axis=0))
-    chash = hash((packed.tobytes(), cyclic, round(float(tube_radius), 4)))
+    chash = _stable_bytes_hash(memoryview(packed))
+    chash = _stable_bytes_hash((chash, cyclic))
     res_tuple = (packed, cyclic, chash, (mn, mx))
     _CURVE_SAMPLE_CACHE[cache_key] = res_tuple
     while len(_CURVE_SAMPLE_CACHE) > 24:
@@ -1977,6 +2137,7 @@ def _recompute_masks_and_bounds(
     uid: str,
     frame_cur: int,
     dt: float,
+    precomputed_curve_data: Optional[Tuple[np.ndarray, bool, int, Tuple[Tuple[float, float, float], Tuple[float, float, float]]]] = None,
 ) -> Dict[str, Any]:
     gx, gy, gz = nx * dx, ny * dx, nz * dx
     if e_world is None:
@@ -2009,7 +2170,8 @@ def _recompute_masks_and_bounds(
         )
         if col_vox is not None:
             col_mask, solid_hash, vel_c = col_vox
-            has_col = 2
+            if np.any(col_mask):
+                has_col = 2
             if vel_c is not None:
                 solid_vel_data = vel_c
                 svel_hash = vel_c[3]
@@ -2024,10 +2186,15 @@ def _recompute_masks_and_bounds(
                 solid_vel_data = vel_e
                 svel_hash = vel_e[3]
             elif vel_e is not None and solid_vel_data is not None:
-                svx = solid_vel_data[0] + vel_e[0]
-                svy = solid_vel_data[1] + vel_e[1]
-                svz = solid_vel_data[2] + vel_e[2]
-                svel_hash = hash((solid_vel_data[3], vel_e[3]))
+                # Prefer solid collider velocity where colliders occupy cells instead of summing overlapping velocities
+                if col_mask is not None:
+                    solid_occ = col_mask > 0
+                    svx = np.where(solid_occ, solid_vel_data[0], vel_e[0])
+                    svy = np.where(solid_occ, solid_vel_data[1], vel_e[1])
+                    svz = np.where(solid_occ, solid_vel_data[2], vel_e[2])
+                else:
+                    svx, svy, svz = vel_e[0], vel_e[1], vel_e[2]
+                svel_hash = _stable_bytes_hash((solid_vel_data[3], vel_e[3]))
                 solid_vel_data = (svx, svy, svz, svel_hash)
 
     if fire_spread > 1e-4:
@@ -2035,7 +2202,9 @@ def _recompute_masks_and_bounds(
         if bm is not None:
             burn_mask, burn_hash = bm
 
-    curve_data = _sample_curve_guide(curve_obj, c_radius) if curve_obj is not None else None
+    curve_data = precomputed_curve_data if precomputed_curve_data is not None else (
+        _sample_curve_guide(curve_obj, c_radius) if curve_obj is not None else None
+    )
     curve_hash = curve_data[2] if curve_data is not None else 0
     return {
         "e_min": e_min,
@@ -2083,9 +2252,11 @@ class _StepBundle:
     mesh_vel_mult: float
     dt: float
     frame_cur: int
+    frame_start: int
     base_e_vel: Tuple[float, float, float]
     lookdev_overrides: Dict[str, Any]
     mesh_sig: Tuple[Any, ...]
+    material_override: Optional[bpy.types.Material] = None
 
 
 def _is_emitter_active(frame_index: int, source_frames: int, pulse_interval: int) -> bool:
@@ -2101,7 +2272,9 @@ def _obj_topo_sig(objs: Tuple[bpy.types.Object, ...]) -> Tuple[Any, ...]:
     for o in objs:
         d = getattr(o, "data", None)
         nv = len(d.vertices) if (d is not None and hasattr(d, "vertices")) else 0
-        out.append((o.as_pointer(), nv))
+        ne = len(d.edges) if (d is not None and hasattr(d, "edges")) else 0
+        np_c = len(d.polygons) if (d is not None and hasattr(d, "polygons")) else 0
+        out.append((_obj_key(o), nv, ne, np_c))
     return tuple(out)
 
 
@@ -2144,7 +2317,8 @@ def _build_solver_params(
     max_grid_extent = max(32, min(256, _int_val(get("Max Grid Extent", 128), 128)))
     close_floor = bool(get("Close Floor", False))
     floor_z = max(-1000.0, min(1000.0, _float_val(get("Floor Z", 0.0), 0.0)))
-    host_loc = tuple(float(v) for v in host_obj.matrix_world.translation)
+    host_mw = _resolve_world_matrix(host_obj)
+    host_loc = tuple(float(v) for v in host_mw.translation)
 
     emit_obj = get("Emitter", None)
     emit_col = get("Emitter Collection", None)
@@ -2231,9 +2405,10 @@ def _build_solver_params(
 
     uid = solver_node.solver_uid
     frame_cur = int(scene.frame_current)
+    frame_start = int(scene.frame_start)
     col_vel = [0.0, 0.0, 0.0]
-    col_ptr = col_obj.as_pointer() if col_obj is not None else (col_objs[0].as_pointer() if col_objs else 0)
-    emit_ptr = emit_fallback.as_pointer()
+    col_key = _obj_key(col_obj) if col_obj is not None else (_obj_key(col_objs[0]) if col_objs else "")
+    emit_key = _obj_key(emit_fallback)
     col_center = (
         (0.5 * (c_world[0][0] + c_world[1][0]), 0.5 * (c_world[0][1] + c_world[1][1]), 0.5 * (c_world[0][2] + c_world[1][2]))
         if c_world is not None
@@ -2248,20 +2423,24 @@ def _build_solver_params(
     prev = _MOTION_STATE.get(uid)
     if prev is not None and frame_cur == prev["frame"] + 1:
         inv_dt = 1.0 / max(1e-3, dt)
-        if col_center is not None and prev["col_ptr"] == col_ptr and prev["col_center"] is not None:
+        if col_center is not None and prev.get("col_key") == col_key and prev["col_center"] is not None:
             for k in range(3):
                 col_vel[k] = max(-10.0, min(10.0, (col_center[k] - prev["col_center"][k]) * inv_dt))
-        if emit_center is not None and prev["emit_ptr"] == emit_ptr and prev["emit_center"] is not None:
+        if emit_center is not None and prev.get("emit_key") == emit_key and prev["emit_center"] is not None:
             for k in range(3):
                 e_vel[k] += max(-8.0, min(8.0, (emit_center[k] - prev["emit_center"][k]) * inv_dt)) * 0.45
 
     _MOTION_STATE[uid] = {
         "frame": frame_cur,
-        "col_ptr": col_ptr,
+        "col_key": col_key,
         "col_center": col_center,
-        "emit_ptr": emit_ptr,
+        "emit_key": emit_key,
         "emit_center": emit_center,
     }
+
+    mat_ov = phys_overrides.get("Material")
+    if not isinstance(mat_ov, bpy.types.Material):
+        mat_ov = None
 
     wind_v = _vec3(get("Wind Force"), (0.0, 0.0, 0.0))
     params = ns.SolverParams(
@@ -2303,7 +2482,7 @@ def _build_solver_params(
         flame_expansion=max(-3.5, min(10.0, _float_val(get("Flame Expansion", 0.35), 0.35))),
         viscosity=max(0.0, min(1.0, _float_val(get("Viscosity", 0.0), 0.0))),
         source_frames=max(0, min(300, _int_val(get("Burst Frames", 0), 0))),
-        close_floor=0,
+        close_floor=1 if close_floor else 0,
         has_custom_emitter=0,
         has_curve_guide=has_curve,
         curve_flow_speed=c_flow,
@@ -2319,7 +2498,7 @@ def _build_solver_params(
         axis_swirl=max(-10.0, min(10.0, _float_val(get("Axis Swirl", 0.0), 0.0))),
         flame_curl_detail=max(0.1, min(4.0, _float_val(get("Flame Curl Detail", 1.0), 1.0))),
         flame_sharpness=max(0.25, min(3.0, _float_val(get("Flame Sharpness", 1.0), 1.0))),
-        volume_smoothness=max(0.0, min(1.0, _float_val(get("Volume Smoothness", 0.72), 0.72))),
+        volume_smoothness=max(0.0, min(1.0, _float_val(get("Volume Smoothness", 0.14), 0.14))),
         air_drag=max(0.0, min(5.0, _float_val(get("Air Drag", 0.35), 0.35))),
         thermal_diffusion=max(0.0, min(1.0, _float_val(get("Thermal Diffusion", 0.22), 0.22))),
         fire_spread=fire_spread,
@@ -2371,9 +2550,11 @@ def _build_solver_params(
         mesh_vel_mult=mesh_vel_mult,
         dt=dt,
         frame_cur=frame_cur,
+        frame_start=frame_start,
         base_e_vel=base_e_vel,  # type: ignore[arg-type]
         lookdev_overrides=lookdev_overrides,
         mesh_sig=mesh_sig,
+        material_override=mat_ov,
     )
 
 
@@ -2398,6 +2579,7 @@ def _cache_signature(
         "DOMAINLESS_V1",
         getattr(solver_node, "preset", "CUSTOM"),
         getattr(solver_node, "shape_mode", "AUTO"),
+        int(sd.frame_start),
         round(sd.dx, 5),
         int(sd.grid_padding),
         int(sd.max_grid_extent),
@@ -2506,6 +2688,7 @@ def _apply_grid_bounds_and_upload_masks(
         uid=uid,
         frame_cur=frame_cur,
         dt=sd.dt,
+        precomputed_curve_data=sd.curve_data,
     )
     for k in range(3):
         sd.params.emit_min[k] = float(bound_res["e_min"][k])
@@ -2526,7 +2709,7 @@ def _apply_grid_bounds_and_upload_masks(
         nz,
         round(dx, 5),
     )
-    c_combined_hash = hash(dom_sig_c) if sd.curve_data is not None else 0
+    c_combined_hash = _stable_bytes_hash(dom_sig_c) if sd.curve_data is not None else 0
     prev_hashes = _MASK_LAST_HASH.get(uid, (0, 0, 0, 0, 0))
     if len(prev_hashes) < 5:
         prev_hashes = (0, 0, 0, 0, 0)
@@ -2548,8 +2731,11 @@ def _apply_grid_bounds_and_upload_masks(
         eng.set_curve_guide(sd.curve_data[0], eff_dom_min_world, dx, sd.params.curve_radius, cyclic=sd.curve_data[1])
     elif sd.curve_data is None and (did_reset or prev_hashes[2] != 0):
         eng.set_curve_guide(None, eff_dom_min_world, dx, sd.params.curve_radius, cyclic=False)
-    burn_combo_hash = hash((burn_hash, round(sd.surface_fuel, 3))) if burn_mask is not None else 0
-    if did_reset or frame_cur <= start_f or (not grid_changed and burn_combo_hash != prev_hashes[3]):
+    burn_combo_hash = _stable_bytes_hash((burn_hash, round(sd.surface_fuel, 3))) if burn_mask is not None else 0
+    if burn_mask is None:
+        if did_reset or prev_hashes[3] != 0:
+            eng.set_burnable_mask(None, sd.surface_fuel)
+    elif did_reset or frame_cur <= start_f or grid_changed or burn_combo_hash != prev_hashes[3]:
         eng.set_burnable_mask(burn_mask, sd.surface_fuel)
     if solid_vel_data is not None and (grid_changed or did_reset or svel_hash != prev_hashes[4]):
         eng.set_solid_velocity(solid_vel_data[0], solid_vel_data[1], solid_vel_data[2])
@@ -2565,7 +2751,7 @@ def _remove_auto_fire_light(uid: str) -> None:
         return
     lname = f"PG_FireLight_{uid}"
     obj = bpy.data.objects.get(lname)
-    if obj is not None:
+    if obj is not None and obj.type == "LIGHT":
         ld = obj.data
         bpy.data.objects.remove(obj, do_unlink=True)
         if ld is not None and ld.users == 0:
@@ -2589,7 +2775,10 @@ def _sync_auto_fire_light(
         return
     lname = f"PG_FireLight_{uid}"
     obj = bpy.data.objects.get(lname)
-    if obj is None or obj.type != "LIGHT":
+    if obj is not None and obj.type != "LIGHT":
+        obj.name = f"{lname}_stale_{uuid.uuid4().hex[:6]}"
+        obj = None
+    if obj is None:
         ld = bpy.data.lights.new(name=lname, type="POINT")
         obj = bpy.data.objects.new(name=lname, object_data=ld)
         scene.collection.objects.link(obj)
@@ -2621,16 +2810,26 @@ def _read_lookdev_dict(
     lk_ov: Dict[str, Any],
 ) -> Dict[str, Any]:
     """Gather effective look-dev parameters merging wrapper overrides and node properties."""
+    def _num(key: str, default: float) -> float:
+        v = lk_ov.get(key)
+        return float(default if v is None else v)
+
+    def _tint(key: str, default: Tuple[float, float, float]) -> Tuple[float, float, float]:
+        v = lk_ov.get(key)
+        if v is None or not hasattr(v, "__len__") or len(v) < 3:
+            return default
+        return (float(v[0]), float(v[1]), float(v[2]))
+
     return {
         "style": str(lk_ov.get("flame_color") or getattr(solver_node, "flame_color", "BLACKBODY")),
-        "fire_mult": float(lk_ov.get("fire_multiplier", solver_node.fire_multiplier)),
-        "smoke_mult": float(lk_ov.get("smoke_opacity", solver_node.smoke_opacity)),
-        "temp_shift": float(lk_ov.get("fire_temp_shift", solver_node.fire_temp_shift)),
-        "blackbody_blend": float(lk_ov.get("blackbody_blend", getattr(solver_node, "blackbody_blend", 0.16))),
-        "smoke_tint": tuple(lk_ov.get("smoke_tint", tuple(solver_node.smoke_tint))),
-        "shadow_tint": tuple(lk_ov.get("shadow_tint", tuple(getattr(solver_node, "shadow_tint", (0.34, 0.34, 0.38))))),
-        "anisotropy": float(lk_ov.get("anisotropy", getattr(solver_node, "anisotropy", 0.28))),
-        "detail_scale": float(lk_ov.get("pyro_detail_scale", getattr(solver_node, "pyro_detail_scale", 1.0))),
+        "fire_mult": _num("fire_multiplier", float(solver_node.fire_multiplier)),
+        "smoke_mult": _num("smoke_opacity", float(solver_node.smoke_opacity)),
+        "temp_shift": _num("fire_temp_shift", float(solver_node.fire_temp_shift)),
+        "blackbody_blend": _num("blackbody_blend", float(getattr(solver_node, "blackbody_blend", 0.16))),
+        "smoke_tint": _tint("smoke_tint", tuple(solver_node.smoke_tint)),
+        "shadow_tint": _tint("shadow_tint", tuple(getattr(solver_node, "shadow_tint", (0.34, 0.34, 0.38)))),
+        "anisotropy": _num("anisotropy", float(getattr(solver_node, "anisotropy", 0.28))),
+        "detail_scale": _num("pyro_detail_scale", float(getattr(solver_node, "pyro_detail_scale", 1.0))),
     }
 
 
@@ -2659,9 +2858,11 @@ def _step_gpu_direct_path(
     sig: Tuple[Any, ...],
     spark_size: float,
     spark_streak: float,
+    active_bbox: Optional[Tuple[int, int, int, int, int, int]] = None,
 ) -> bool:
     """Fast real-time viewport path: stream active bbox RGBA directly to Vulkan/OpenGL and skip GN VDB rebuild."""
-    x0, y0, z0, x1, y1, z1 = eng.last_bbox
+    cur_bbox = active_bbox if active_bbox is not None else eng.last_bbox
+    x0, y0, z0, x1, y1, z1 = cur_bbox
     bx, by, bz = max(0, x1 - x0), max(0, y1 - y0), max(0, z1 - z0)
     non_empty = bx > 0 and by > 0 and bz > 0
 
@@ -2673,9 +2874,12 @@ def _step_gpu_direct_path(
 
         if cached_sub_f32 is not None:
             nat_n3 = bx * by * bz * 3
-            if eff_upres:
+            if cached_sub_f32.size < nat_n3:
+                non_empty = False
+            elif eff_upres:
                 if (eng.nx, eng.ny, eng.nz) != (nx, ny, nz):
                     eng.resize_if_needed(nx, ny, nz)
+                    eng.last_frame = -1
                 dft_pool = _DFT_POOL_SCRATCH.get(uid)
                 if dft_pool is None or dft_pool.size < eff_verts * 3:
                     dft_pool = np.zeros((max(8192, eff_verts * 3),), dtype=np.float32)
@@ -2684,8 +2888,9 @@ def _step_gpu_direct_path(
                 packed_full.fill(0.0)
                 view = packed_full.reshape(nx, ny, nz, 3)
                 view[x0:x1, y0:y1, z0:z1, :] = cached_sub_f32[:nat_n3].reshape(bx, by, bz, 3)
+                eng.last_frame = -1
                 eng.pack_active_bbox_upres2x(
-                    eng.last_bbox,
+                    cur_bbox,
                     dft_pool[: eff_verts * 3],
                     out_rest2x=None,
                     pack_rest=False,
@@ -2700,12 +2905,13 @@ def _step_gpu_direct_path(
                     cached_sub_f32[:nat_n3].reshape(bx, by, bz, 3),
                     (2, 1, 0, 3),
                 )
-            rgba_view = rgba_pool[: eff_verts * 4].reshape(eff_bz, eff_by, eff_bx, 4)
-            rgba_view[..., 0:3] = src_zyx
-            rgba_view[..., 3] = 0.0
+            if non_empty:
+                rgba_view = rgba_pool[: eff_verts * 4].reshape(eff_bz, eff_by, eff_bx, 4)
+                rgba_view[..., 0:3] = src_zyx
+                rgba_view[..., 3] = 0.0
         else:
             eff_bx, eff_by, eff_bz = eng.pack_active_bbox_rgba(
-                eng.last_bbox,
+                cur_bbox,
                 rgba_pool,
                 upres_2x=eff_upres,
                 wavelet_strength=sd_base.params.wavelet_detail,
@@ -2718,7 +2924,7 @@ def _step_gpu_direct_path(
                 if c_sub is None or c_sub.size < nat_n3:
                     c_sub = np.empty((nat_n3,), dtype=np.float32)
                     _CACHE_SUB_SCRATCH[uid] = c_sub
-                eng.pack_active_bbox(eng.last_bbox, c_sub[:nat_n3], out_rest=None, pack_rest=False)
+                eng.pack_active_bbox(cur_bbox, c_sub[:nat_n3], out_rest=None, pack_rest=False)
                 sc.GLOBAL_SIM_CACHE.put_compact(
                     uid,
                     frame,
@@ -2726,7 +2932,7 @@ def _step_gpu_direct_path(
                     nx,
                     ny,
                     nz,
-                    eng.last_bbox,
+                    cur_bbox,
                     c_sub[:nat_n3],
                     particles=parts_norm,
                     particle_vels=pvels_norm,
@@ -2736,6 +2942,7 @@ def _step_gpu_direct_path(
                     write_disk=disk_cache,
                 )
 
+    if non_empty:
         bmin_w = (eff_dom_min_world[0] + x0 * dx, eff_dom_min_world[1] + y0 * dx, eff_dom_min_world[2] + z0 * dx)
         bmax_w = (eff_dom_min_world[0] + x1 * dx, eff_dom_min_world[1] + y1 * dx, eff_dom_min_world[2] + z1 * dx)
         gx_tot, gy_tot, gz_tot = nx * dx, ny * dx, nz * dx
@@ -2786,7 +2993,7 @@ def _step_gpu_direct_path(
                 nx,
                 ny,
                 nz,
-                eng.last_bbox,
+                cur_bbox,
                 np.empty((0,), dtype=np.float32),
                 particles=parts_norm,
                 particle_vels=pvels_norm,
@@ -2801,7 +3008,7 @@ def _step_gpu_direct_path(
     was_gn_active = _LAST_GN_ACTIVE.get(uid)
     if was_gn_active is not False:
         ox_s, oy_s, oz_s = eng.dom_offset_voxels
-        host_loc = tuple(float(v) for v in host_obj.matrix_world.translation)
+        host_loc = tuple(float(v) for v in _resolve_world_matrix(host_obj).translation)
         dom_min = (eff_dom_min_world[0] - host_loc[0], eff_dom_min_world[1] - host_loc[1], eff_dom_min_world[2] - host_loc[2])
         bmin_l = (dom_min[0] + x0 * dx, dom_min[1] + y0 * dx, dom_min[2] + z0 * dx) if non_empty else dom_min
         bmax_l = (dom_min[0] + x1 * dx, dom_min[1] + y1 * dx, dom_min[2] + z1 * dx) if non_empty else (
@@ -2873,7 +3080,7 @@ def step_solver_node(
     sig = _cache_signature(solver_node, sd_base)
 
     cached_hit = None
-    if enable_cache and not _BYPASS_CACHE_READ:
+    if enable_cache and uid not in _BYPASS_CACHE_UIDS:
         cached_hit = sc.GLOBAL_SIM_CACHE.restore_domainless(uid, frame, sig, allow_disk=disk_cache)
 
     parts_norm: np.ndarray
@@ -2882,12 +3089,16 @@ def step_solver_node(
     light_info: Tuple[float, float, float, float]
     eff_dom_min_world: Tuple[float, float, float]
     cached_sub_f32: Optional[np.ndarray] = None
+    catchup_truncated = False
+    active_bbox: Tuple[int, int, int, int, int, int] = (0, 0, 0, 0, 0, 0)
 
     if cached_hit is not None:
         steps = 0
-        (nx, ny, nz), bbox_hit, cached_sub_f32, parts_norm, pvels_norm, ptemps_norm, restored_origin, light_info = cached_hit
+        (nx, ny, nz), active_bbox, cached_sub_f32, parts_norm, pvels_norm, ptemps_norm, restored_origin, light_info = cached_hit
         eng = _get_engine(uid, nx, ny, nz)
-        eng.last_bbox = bbox_hit
+        eng.last_bbox = active_bbox
+        # Invalidate live continuity so the next uncached step won't evolve from stale/overwritten fields
+        eng.last_frame = -1
         eng.set_origin(*restored_origin)
         eff_dom_min_world = eng.world_min(dx)
     else:
@@ -2899,27 +3110,31 @@ def step_solver_node(
             steps = 1
         elif eng.last_frame < start_f or frame < eng.last_frame or eng.last_frame < frame - 1:
             did_reset = True
-            steps = min(24, max(1, frame - start_f + 1))
+            raw_needed = max(1, frame - start_f + 1)
+            steps = min(24, raw_needed)
+            catchup_truncated = raw_needed > 24
         elif frame > eng.last_frame:
             steps = min(16, frame - eng.last_frame)
 
+        e_wmin, e_wmax = sd_base.e_world if sd_base.e_world is not None else ((0.0, 0.0, 0.0), (0.5, 0.5, 0.5))
         if steps > 0:
             base_f = frame - steps + 1
             for sf in range(base_f, frame + 1):
                 is_init_step = did_reset and (sf == base_f)
                 em_active = _is_emitter_active(sf, sd_base.params.source_frames, sd_base.params.pulse_interval)
                 new_origin, new_dims = ns.plan_domainless_grid(
-                    cur_origin=None if (is_init_step or eng is None) else tuple(eng.dom_offset_voxels),
-                    cur_dims=None if (is_init_step or eng is None) else (eng.nx, eng.ny, eng.nz),
+                    voxel_size=dx,
+                    emit_world_min=e_wmin,
+                    emit_world_max=e_wmax,
+                    current_origin=None if (is_init_step or eng is None) else tuple(eng.dom_offset_voxels),  # type: ignore[arg-type]
+                    current_dims=None if (is_init_step or eng is None) else (eng.nx, eng.ny, eng.nz),
                     active_bbox=None if (is_init_step or eng is None) else eng.last_bbox,
-                    emitter_world=sd_base.e_world,
-                    dx=dx,
+                    extra_world_bounds=sd_base.extra_world_bounds,
                     padding_voxels=sd_base.grid_padding,
                     max_extent=sd_base.max_grid_extent,
-                    close_floor=sd_base.close_floor,
-                    floor_z=sd_base.floor_z,
-                    extra_world_bounds=sd_base.extra_world_bounds,
-                    emitter_active=em_active,
+                    floor_enabled=sd_base.close_floor,
+                    floor_world_z=sd_base.floor_z,
+                    anchor_emitter=em_active,
                 )
                 grid_changed = False
                 if is_init_step or eng is None:
@@ -2943,7 +3158,7 @@ def step_solver_node(
                     sf,
                     start_f,
                     did_reset=is_init_step,
-                    grid_changed=grid_changed or (sf == base_f),
+                    grid_changed=grid_changed,
                 )
                 sd_base.params.frame_index = sf
                 eng.step(sd_base.params)
@@ -2953,12 +3168,13 @@ def step_solver_node(
 
         assert eng is not None
         nx, ny, nz = eng.nx, eng.ny, eng.nz
+        active_bbox = eng.last_bbox
         parts_norm = eng.get_particles()
         pvels_norm = eng.get_particle_velocities()
         ptemps_norm = eng.get_particle_temps()
         light_info = eng.get_flame_light_info()
 
-    host_loc = tuple(float(v) for v in host_obj.matrix_world.translation)
+    host_loc = tuple(float(v) for v in _resolve_world_matrix(host_obj).translation)
     dom_min = (eff_dom_min_world[0] - host_loc[0], eff_dom_min_world[1] - host_loc[1], eff_dom_min_world[2] - host_loc[2])
     gx_tot, gy_tot, gz_tot = nx * dx, ny * dx, nz * dx
     _sync_auto_fire_light(
@@ -2977,6 +3193,7 @@ def step_solver_node(
     lk_ov = sd_base.lookdev_overrides
     lk = _read_lookdev_dict(solver_node, lk_ov)
     use_gpu_direct = gv.is_gpu_viewport_active()
+    allow_cache_write = enable_cache and (not catchup_truncated)
 
     if use_gpu_direct:
         spark_sz = 0.005
@@ -3004,24 +3221,26 @@ def step_solver_node(
             pvels_norm,
             ptemps_norm,
             light_info,
-            enable_cache,
+            allow_cache_write,
             disk_cache,
             steps,
             frame,
             sig,
             spark_sz,
             spark_st,
+            active_bbox=active_bbox,
         )
 
     gv.set_solver_visible(uid, False)
-    mat_cur = _resolve_socket_value(
-        solver_node, "Material", wrapper_stack, mod, top_tree, iface_map=iface_map, link_maps=link_maps
-    )
+    mat_cur = sd_base.material_override
+    if mat_cur is None:
+        mat_cur = _resolve_socket_value(
+            solver_node, "Material", wrapper_stack, mod, top_tree, iface_map=iface_map, link_maps=link_maps
+        )
     if lk_ov.get("flame_color"):
         style_m = sb.get_or_create_pyro_material(style=str(lk_ov["flame_color"]))
         if not isinstance(mat_cur, bpy.types.Material) or mat_cur.name.startswith("PG_Pyro_"):
             mat_cur = style_m
-            _apply_param_to_node_and_modifiers(solver_node, "Material", style_m)
     if isinstance(mat_cur, bpy.types.Material):
         sb.update_pyro_lookdev(
             lk["fire_mult"],
@@ -3035,7 +3254,7 @@ def step_solver_node(
             pyro_detail_scale=lk["detail_scale"],
         )
 
-    x0, y0, z0, x1, y1, z1 = eng.last_bbox
+    x0, y0, z0, x1, y1, z1 = active_bbox
     bx, by, bz = max(0, x1 - x0), max(0, y1 - y0), max(0, z1 - z0)
     non_empty = bx > 0 and by > 0 and bz > 0
     if non_empty:
@@ -3057,13 +3276,16 @@ def step_solver_node(
     if non_empty:
         if cached_sub_f32 is not None:
             nat_n3 = bx * by * bz * 3
-            if upres_2x:
+            if cached_sub_f32.size < nat_n3:
+                non_empty = False
+            elif upres_2x:
                 packed_full = eng.get_packed_dft()
                 packed_full.fill(0.0)
                 view = packed_full.reshape(nx, ny, nz, 3)
                 view[x0:x1, y0:y1, z0:z1, :] = cached_sub_f32[:nat_n3].reshape(bx, by, bz, 3)
+                eng.last_frame = -1
                 eng.pack_active_bbox_upres2x(
-                    eng.last_bbox,
+                    active_bbox,
                     dft_pool[:eff_n3],
                     out_rest2x=None,
                     pack_rest=False,
@@ -3071,7 +3293,7 @@ def step_solver_node(
                 )
             else:
                 dft_pool[:eff_n3] = cached_sub_f32[:eff_n3]
-            if use_rest:
+            if use_rest and non_empty:
                 rest_obj, rest_mesh, rest_pool = _get_or_create_pooled_buffer(
                     uid, ".PG_SF_RestM_", ".PG_SF_RestO_", eff_verts, _REST_POOL_SCRATCH
                 )
@@ -3096,19 +3318,19 @@ def step_solver_node(
                 rest_arg = rest_pool[:eff_n3]
             if upres_2x:
                 eng.pack_active_bbox_upres2x(
-                    eng.last_bbox,
+                    active_bbox,
                     dft_pool[:eff_n3],
                     out_rest2x=rest_arg,
                     pack_rest=use_rest,
                     wavelet_strength=sd_base.params.wavelet_detail,
                 )
-                if enable_cache and steps > 0:
+                if allow_cache_write and steps > 0:
                     nat_n3 = bx * by * bz * 3
                     c_sub = _CACHE_SUB_SCRATCH.get(uid)
                     if c_sub is None or c_sub.size < nat_n3:
                         c_sub = np.empty((nat_n3,), dtype=np.float32)
                         _CACHE_SUB_SCRATCH[uid] = c_sub
-                    eng.pack_active_bbox(eng.last_bbox, c_sub[:nat_n3], out_rest=None, pack_rest=False)
+                    eng.pack_active_bbox(active_bbox, c_sub[:nat_n3], out_rest=None, pack_rest=False)
                     sc.GLOBAL_SIM_CACHE.put_compact(
                         uid,
                         frame,
@@ -3116,7 +3338,7 @@ def step_solver_node(
                         nx,
                         ny,
                         nz,
-                        eng.last_bbox,
+                        active_bbox,
                         c_sub[:nat_n3],
                         particles=parts_norm,
                         particle_vels=pvels_norm,
@@ -3127,12 +3349,12 @@ def step_solver_node(
                     )
             else:
                 eng.pack_active_bbox(
-                    eng.last_bbox,
+                    active_bbox,
                     dft_pool[:eff_n3],
                     out_rest=rest_arg,
                     pack_rest=use_rest,
                 )
-                if enable_cache and steps > 0:
+                if allow_cache_write and steps > 0:
                     sc.GLOBAL_SIM_CACHE.put_compact(
                         uid,
                         frame,
@@ -3140,7 +3362,7 @@ def step_solver_node(
                         nx,
                         ny,
                         nz,
-                        eng.last_bbox,
+                        active_bbox,
                         dft_pool[:eff_n3],
                         particles=parts_norm,
                         particle_vels=pvels_norm,
@@ -3156,7 +3378,7 @@ def step_solver_node(
                 _REST_ZEROED[uid] = False
     else:
         dft_pool[:3] = 0.0
-        if enable_cache and cached_sub_f32 is None and steps > 0:
+        if allow_cache_write and cached_sub_f32 is None and steps > 0:
             sc.GLOBAL_SIM_CACHE.put_compact(
                 uid,
                 frame,
@@ -3164,7 +3386,7 @@ def step_solver_node(
                 nx,
                 ny,
                 nz,
-                eng.last_bbox,
+                active_bbox,
                 dft_pool[:0],
                 particles=parts_norm,
                 particle_vels=pvels_norm,
@@ -3183,8 +3405,17 @@ def step_solver_node(
         if prt_info is not None and prt_info.inputs["Object"].default_value != prt_obj:
             prt_info.inputs["Object"].default_value = prt_obj
         prt_cmp = sub.nodes.get("PG_PrtCount")
-        if prt_cmp is not None and prt_cmp.inputs[1].default_value != p_cnt:
-            prt_cmp.inputs[1].default_value = p_cnt
+        if prt_cmp is not None:
+            cmp_a = _get_compare_input(prt_cmp, "A", "INT")
+            cmp_b = _get_compare_input(prt_cmp, "B", "INT")
+            if cmp_a is not None and not cmp_a.is_linked:
+                idx_node = next((n for n in sub.nodes if n.bl_idname == "GeometryNodeInputIndex"), None)
+                if idx_node is None:
+                    idx_node = sub.nodes.new("GeometryNodeInputIndex")
+                    idx_node.location = (860, -640)
+                sub.links.new(idx_node.outputs["Index"], cmp_a)
+            if cmp_b is not None and int(cmp_b.default_value) != p_cnt:
+                cmp_b.default_value = p_cnt
         _LAST_PRT_CNT[uid] = p_cnt
         if p_cnt > 0:
             _PRT_POS_SCRATCH.fill(0.0)
@@ -3327,9 +3558,16 @@ def _on_frame_change_post(scene: bpy.types.Scene, *_args: Any) -> None:
             if mod.type != "NODES" or mod.node_group is None:
                 continue
             for solver_node, wstack in _iter_solver_nodes_in_tree(mod.node_group):
-                if step_solver_node(solver_node, obj, scene, mod=mod, top_tree=mod.node_group, wrapper_stack=wstack):
-                    needs_mat_time = True
-                stepped = True
+                try:
+                    if step_solver_node(solver_node, obj, scene, mod=mod, top_tree=mod.node_group, wrapper_stack=wstack):
+                        needs_mat_time = True
+                    stepped = True
+                except Exception:
+                    _LOG.exception(
+                        "Failed stepping Smoke & Fire Solver '%s' on object '%s'",
+                        getattr(solver_node, "solver_uid", ""),
+                        getattr(obj, "name", ""),
+                    )
     if stepped:
         if needs_mat_time:
             sb.update_pyro_material_time(float(scene.frame_current))
@@ -3387,26 +3625,43 @@ def restore_gpu_viewport_if_needed(scene: Optional[bpy.types.Scene]) -> None:
 
 
 @persistent
+def _on_undo_redo_post(*_args: Any) -> None:
+    """Invalidate pointer-keyed and cached metadata after Blender undo/redo."""
+    _LAST_CGT.clear()
+    _VALIDATED_INTERNAL_TREES.clear()
+    _PREV_VERTS.clear()
+    _LAST_PRT_CNT.clear()
+    _LAST_GN_ACTIVE.clear()
+    _MOTION_STATE.clear()
+    _MASK_LAST_HASH.clear()
+    _REST_ZEROED.clear()
+    gv.clear_all_gpu_volumes()
+    sb.reset_shader_caches()
+
+
+@persistent
 def _on_load_post(*_args: Any) -> None:
-    cleanup_all_engines()
+    cleanup_all_engines(remove_lights=False)
+    gv.reset_render_state()
     gv.ensure_render_handlers()
-    _upgrade_saved_lookdev_and_fx()
-    tt.sync_all_blend_tooltips()
-    scene = getattr(bpy.context, "scene", None)
-    if scene is not None:
-        _sync_scene_view_layers(scene)
-        _on_frame_change_post(scene)
-    if not bpy.app.timers.is_registered(_deferred_scene_warmup):
+    if getattr(bpy.app, "background", False):
+        _upgrade_saved_lookdev_and_fx()
+        tt.sync_all_blend_tooltips()
+        scene = getattr(bpy.context, "scene", None)
+        if scene is not None:
+            _sync_scene_view_layers(scene)
+            _on_frame_change_post(scene)
+    elif not bpy.app.timers.is_registered(_deferred_scene_warmup):
         bpy.app.timers.register(_deferred_scene_warmup, first_interval=0.05)
 
 
-def cleanup_all_engines() -> None:
+def cleanup_all_engines(remove_lights: bool = True) -> None:
     for uid, eng in list(_ENGINES.items()):
         eng.cleanup()
-        _remove_auto_fire_light(uid)
+        if remove_lights:
+            _remove_auto_fire_light(uid)
     _ENGINES.clear()
     _LAST_CGT.clear()
-    _LAST_STRIDE.clear()
     _LAST_PRT_CNT.clear()
     _LAST_GN_ACTIVE.clear()
     _VALIDATED_INTERNAL_TREES.clear()
@@ -3452,6 +3707,9 @@ def _apply_param_to_node_and_modifiers(node: bpy.types.Node, param_name: str, va
         for mod in obj.modifiers:
             if mod.type == "NODES" and mod.node_group == tree:
                 sg.set_gn_modifier_input(mod, iface_sock.identifier, value, obj)
+
+
+_SUPPRESS_PRESET_STEP: bool = False
 
 
 def _on_preset_update(self: "PyroSmokeFireSolverNode", context: Any) -> None:
@@ -3500,15 +3758,12 @@ def _on_preset_update(self: "PyroSmokeFireSolverNode", context: Any) -> None:
                             sg.set_gn_modifier_input(mod, core_item.identifier, is_inf, obj)
         uid = getattr(self, "solver_uid", "")
         if uid:
-            if uid in _ENGINES:
-                _ENGINES.pop(uid).cleanup()
-            _LAST_CGT.pop(uid, None)
-            _MOTION_STATE.pop(uid, None)
-            _MASK_LAST_HASH.pop(uid, None)
-            sc.GLOBAL_SIM_CACHE.clear(uid)
+            _reset_solver_state_for_uid(uid)
     finally:
         _IN_PRESET_UPDATE = False
 
+    if _SUPPRESS_PRESET_STEP:
+        return
     scene = getattr(context, "scene", None) or (bpy.data.scenes[0] if bpy.data.scenes else None)
     if scene is not None:
         _on_frame_change_post(scene)
@@ -3549,6 +3804,8 @@ def _on_flame_color_update(self: "PyroSmokeFireSolverNode", context: Any) -> Non
 
 
 def _on_lookdev_update(self: "PyroSmokeFireSolverNode", context: Any) -> None:
+    if _IN_PRESET_UPDATE:
+        return
     if not gv.is_gpu_viewport_active():
         mat = sb.get_or_create_pyro_material(style=self.flame_color)
         sb.update_pyro_lookdev(
@@ -3584,7 +3841,6 @@ def _reset_solver_state_for_uid(uid: str) -> None:
         _ENGINES.pop(uid).cleanup()
     _remove_auto_fire_light(uid)
     _LAST_CGT.pop(uid, None)
-    _LAST_STRIDE.pop(uid, None)
     _LAST_PRT_CNT.pop(uid, None)
     _LAST_GN_ACTIVE.pop(uid, None)
     _VALIDATED_INTERNAL_TREES.pop(uid, None)
@@ -3619,8 +3875,13 @@ def bind_curve_to_solver(
     set_preset: bool = True,
 ) -> None:
     """Bind a Blender CURVE object as the solver's flow path (domain-less grid tracks curve automatically)."""
+    global _SUPPRESS_PRESET_STEP
     if set_preset and getattr(solver_node, "preset", "") != "CURVE_PATH":
-        solver_node.preset = "CURVE_PATH"
+        _SUPPRESS_PRESET_STEP = True
+        try:
+            solver_node.preset = "CURVE_PATH"
+        finally:
+            _SUPPRESS_PRESET_STEP = False
     _apply_param_to_node_and_modifiers(solver_node, "Guide Curve", curve_obj)
     _reset_solver_state_for_uid(getattr(solver_node, "solver_uid", ""))
 
@@ -3922,9 +4183,14 @@ class PYROGRAN_OT_bake_solver_cache(bpy.types.Operator):
             getattr(obj, "animation_data", None) is not None and obj.animation_data.action is not None
             for obj in scene.objects
         )
+        f_start = int(scene.frame_start)
+        f_end = int(scene.frame_end)
+        if f_end < f_start:
+            self.report({"WARNING"}, "Frame End is before Frame Start")
+            return {"CANCELLED"}
         try:
             if has_anim:
-                for f in range(int(scene.frame_start), int(scene.frame_end) + 1):
+                for f in range(f_start, f_end + 1):
                     scene.frame_set(f)
             else:
                 for obj in scene.objects:
@@ -3934,7 +4200,7 @@ class PYROGRAN_OT_bake_solver_cache(bpy.types.Operator):
                         for sn_node, wstack in _iter_solver_nodes_in_tree(mod.node_group):
                             if self.solver_uid and sn_node.solver_uid != self.solver_uid:
                                 continue
-                            for f in range(int(scene.frame_start), int(scene.frame_end) + 1):
+                            for f in range(f_start, f_end + 1):
                                 scene.frame_current = f
                                 step_solver_node(
                                     sn_node, obj, scene, mod=mod, top_tree=mod.node_group, wrapper_stack=wstack
@@ -3957,10 +4223,13 @@ class PYROGRAN_OT_clear_solver_cache(bpy.types.Operator):
     )
 
     def execute(self, context):
-        sc.GLOBAL_SIM_CACHE.clear(self.solver_uid or None)
-        for uid, eng in _ENGINES.items():
-            if not self.solver_uid or uid == self.solver_uid:
-                eng.reset()
+        if self.solver_uid:
+            _reset_solver_state_for_uid(self.solver_uid)
+        else:
+            cleanup_all_engines(remove_lights=True)
+        scene = getattr(context, "scene", None)
+        if scene is not None:
+            scene.frame_set(scene.frame_current)
         _tag_all_viewports_redraw()
         return {"FINISHED"}
 
@@ -3996,6 +4265,9 @@ class PYROGRAN_OT_bind_selected_curve(bpy.types.Operator):
         if curve_obj is None:
             self.report({"WARNING"}, "Select a Curve object in the 3D Viewport first")
             return {"CANCELLED"}
+        if curve_obj == host_obj:
+            self.report({"WARNING"}, "Cannot bind a Curve to a solver hosted on that same Curve")
+            return {"CANCELLED"}
 
         bind_curve_to_solver(sn_node, host_obj, curve_obj, set_preset=True)
         _on_frame_change_post(scene)
@@ -4017,6 +4289,7 @@ class PYROGRAN_OT_export_vdb_sequence(bpy.types.Operator):
     output_dir: bpy.props.StringProperty(
         description="Destination folder for .vdb files (defaults next to .blend)",
         default="",
+        subtype="DIR_PATH",
     )
     mask_with_density: bpy.props.BoolProperty(
         description="Trim near-empty voxels outside density/flame to shrink exported .vdb size",
@@ -4033,13 +4306,12 @@ class PYROGRAN_OT_export_vdb_sequence(bpy.types.Operator):
 
         sn_node, host_obj, mod, top_tree, wstack = target_pair
         if self.output_dir:
-            out_dir = self.output_dir
+            out_dir = bpy.path.abspath(self.output_dir)
         elif getattr(bpy.data, "filepath", ""):
             out_dir = os.path.splitext(bpy.data.filepath)[0] + "_vdb"
         else:
-            out_dir = f"/home/mad-max/Downloads/{sn_node.preset.lower()}_vdb"
+            out_dir = os.path.join(tempfile.gettempdir(), f"{sn_node.preset.lower()}_vdb")
 
-        global _BYPASS_CACHE_READ
         uid = getattr(sn_node, "solver_uid", "")
         if uid:
             eng_old = _ENGINES.get(uid)
@@ -4048,7 +4320,8 @@ class PYROGRAN_OT_export_vdb_sequence(bpy.types.Operator):
 
         orig = int(scene.frame_current)
         exported = 0
-        _BYPASS_CACHE_READ = True
+        if uid:
+            _BYPASS_CACHE_UIDS.add(uid)
         try:
             for f in range(int(scene.frame_start), int(scene.frame_end) + 1):
                 if int(scene.frame_current) == f:
@@ -4070,8 +4343,13 @@ class PYROGRAN_OT_export_vdb_sequence(bpy.types.Operator):
                         include_rest=(sd_v.params.enable_dual_rest != 0),
                     )
                     exported += 1
+        except Exception as exc:
+            _LOG.exception("OpenVDB sequence export failed")
+            self.report({"ERROR"}, f"OpenVDB export failed: {exc}")
+            return {"CANCELLED"}
         finally:
-            _BYPASS_CACHE_READ = False
+            if uid:
+                _BYPASS_CACHE_UIDS.discard(uid)
             scene.frame_set(orig)
         self.report({"INFO"}, f"Exported {exported} OpenVDB (.vdb) frames to {out_dir}")
         return {"FINISHED"}
@@ -4089,21 +4367,38 @@ CLASSES = (
 def register_solver_node() -> None:
     for cls in CLASSES:
         bpy.utils.register_class(cls)
-    if _on_frame_change_post not in bpy.app.handlers.frame_change_post:
-        bpy.app.handlers.frame_change_post.append(_on_frame_change_post)
-    if _on_load_post not in bpy.app.handlers.load_post:
-        bpy.app.handlers.load_post.append(_on_load_post)
+    for lst, fn in (
+        (bpy.app.handlers.frame_change_post, _on_frame_change_post),
+        (bpy.app.handlers.load_post, _on_load_post),
+        (bpy.app.handlers.undo_post, _on_undo_redo_post),
+        (bpy.app.handlers.redo_post, _on_undo_redo_post),
+    ):
+        if fn not in lst:
+            lst.append(fn)
     if not bpy.app.timers.is_registered(_deferred_scene_warmup):
         bpy.app.timers.register(_deferred_scene_warmup, first_interval=0.05)
 
 
 def unregister_solver_node() -> None:
-    if bpy.app.timers.is_registered(_deferred_scene_warmup):
-        bpy.app.timers.unregister(_deferred_scene_warmup)
-    if _on_frame_change_post in bpy.app.handlers.frame_change_post:
-        bpy.app.handlers.frame_change_post.remove(_on_frame_change_post)
-    if _on_load_post in bpy.app.handlers.load_post:
-        bpy.app.handlers.load_post.remove(_on_load_post)
-    cleanup_all_engines()
+    try:
+        if bpy.app.timers.is_registered(_deferred_scene_warmup):
+            bpy.app.timers.unregister(_deferred_scene_warmup)
+    except Exception:
+        pass
+    for lst, fn in (
+        (bpy.app.handlers.frame_change_post, _on_frame_change_post),
+        (bpy.app.handlers.load_post, _on_load_post),
+        (bpy.app.handlers.undo_post, _on_undo_redo_post),
+        (bpy.app.handlers.redo_post, _on_undo_redo_post),
+    ):
+        try:
+            while fn in lst:
+                lst.remove(fn)
+        except Exception:
+            pass
+    cleanup_all_engines(remove_lights=True)
     for cls in reversed(CLASSES):
-        bpy.utils.unregister_class(cls)
+        try:
+            bpy.utils.unregister_class(cls)
+        except Exception:
+            pass

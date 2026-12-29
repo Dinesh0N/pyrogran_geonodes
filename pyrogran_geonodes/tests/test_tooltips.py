@@ -65,8 +65,7 @@ class TestTooltipsCoverage(unittest.TestCase):
                     if isinstance(st, ast.Return) and isinstance(st.value, ast.List):
                         for tup in st.value.elts:
                             mod_panels.append(tup.elts[0].value)  # type: ignore[union-attr]
-                            for spec_elt in tup.elts[2].elts:  # type: ignore[union-attr]
-                                mod_in.append(spec_elt.elts[0].value)  # type: ignore[union-attr]
+                            mod_in.extend(spec_elt.elts[0].value for spec_elt in tup.elts[2].elts)  # type: ignore[union-attr]
 
         # Extract all sim_group panels & sockets from AST
         sim_ast = _parse_ast("core/sim_group.py")

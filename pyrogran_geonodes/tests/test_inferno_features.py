@@ -96,6 +96,8 @@ def _load_lib() -> ctypes.CDLL:
     lib.sf_create.restype = ctypes.c_void_p
     lib.sf_destroy.argtypes = [ctypes.c_void_p]
     lib.sf_destroy.restype = None
+    lib.sf_reset.argtypes = [ctypes.c_void_p]
+    lib.sf_reset.restype = None
     lib.sf_set_solid_mask.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint8)]
     lib.sf_set_solid_mask.restype = None
     lib.sf_set_emitter_mask.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint8)]
